@@ -919,7 +919,6 @@ const TASKS={
   egh:['Leer y subrayar el tema','Esquema o mapa conceptual','Responder preguntas de examen por escrito','Repaso final: fechas, mapas y conceptos'],
   ebg:['Leer y subrayar el tema','Esquema con los dibujos clave','Responder preguntas de examen','Repaso final: conceptos y dibujos'],
   _eso:['Leer y subrayar el tema','Hacer un esquema o resumen','Responder preguntas tipo examen','Repaso final y dudas']};
-const REV=['flashcards de lo último visto','resumen de memoria (active recall)','ejercicios mezclados de temas anteriores'];
 const MON=['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
 const MONL=['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
 const WDL=['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
@@ -1198,9 +1197,8 @@ function streak(){const ds=new Set(S.log.map(l=>l.date));let d=today();if(!ds.ha
 // Un examen de hoy no pide nota hasta que acaban las clases (14:45)
 const examOver=e=>e.date<today()||(e.date===today()&&new Date().getHours()*60+new Date().getMinutes()>=885);
 const pendingGrades=()=>S.events.filter(e=>e.kind==='examen'&&e.grade==null&&examOver(e)).sort((a,b)=>a.date<b.date?-1:1);
-const upcoming=()=>S.events.filter(e=>e.grade==null&&!e.done&&e.date>=today()&&!(e.kind==='examen'&&examOver(e))).sort((a,b)=>a.date<b.date?-1:1);
+const upcoming=()=>S.events.filter(e=>e.grade==null&&!e.done&&(e.kind==='tarea'||!examOver(e))).sort((a,b)=>a.date.localeCompare(b.date)||a.id.localeCompare(b.id));
 const isDone=(day,key)=>(S.planDone[day]||[]).includes(key);
-const evMins=id=>sum(S.log.filter(l=>l.eventId===id).map(l=>l.min));
 // Tiempo libre de un día concreto: la excepción de ese día o, si no hay, lo normal de ese día de la semana
 const availOn=day=>S.exc[day]!=null?S.exc[day]:(S.avail[parse(day).getDay()]||0);
 
@@ -1211,78 +1209,306 @@ const classesOn=day=>S.sched[parse(day).getDay()]||[];
 const isSubj=c=>S.subjects.some(s=>s.id===c);
 function nextClass(subj,from){for(let i=1;i<=14;i++){const d=addDays(from,i);if(classesOn(d).includes(subj))return d}return null}
 
-/* ====== Carga de cada examen ====== */
-// Minutos totales que necesita un examen o tarea
-function needMin(e){
-  if(e.hours>0)return Math.round(e.hours*60);
+/* ====== Carga, historial y plan conjunto ====== */
+const planMinutes=n=>Number.isFinite(+n)?Math.max(0,Math.floor(+n)):0;
+const difficulty=e=>LV[e.level]?.m||LV.normal.m;
+const studyTopics=e=>(e.topicIds||[]).map(id=>(S.topics[e.subj]||[]).find(x=>x.id===id)).filter(Boolean);
+function baseMinutes(e){
   if(e.kind==='tarea')return 60;
-  const t=sb(e.subj).target,m=(e.temas||1)*(HPT[e.subj]||HPT[ALIAS[e.subj]]||hptDef())*(LV[e.level||'normal'].m)*(t>=9?1.15:1);
-  return Math.round(m*60/15)*15}
-// Cuántos días antes hay que empezar
+  const topics=e.topicIds?.length||Math.max(1,planMinutes(e.temas));
+  return topics*(HPT[e.subj]||HPT[ALIAS[e.subj]]||hptDef())*difficulty(e)*60;
+}
+function gradeRisk(id,avg=subjAvg(id)){
+  const target=sb(id).target;
+  if(avg==null)return target==null?1:1+Math.max(0,target-7.5)*.04;
+  const averageRisk=Math.max(-.15,Math.min(.35,(7.5-avg)/10));
+  const goalRisk=target==null?0:Math.max(0,Math.min(.15,(target-avg)/10));
+  return Math.min(1.45,1+averageRisk+goalRisk);
+}
+function studyHistory(day){
+  const byEvent=new Map(),byKey=new Map(),recent=new Map(),checked=new Map(),unkeyedToday=new Map();
+  let logged=0;
+  // Dos dispositivos pueden marcar el mismo bloque antes de sincronizar. Cuenta una sola vez esa
+  // confirmación manual, aunque ambas entradas sigan en el historial. Las sesiones de reloj sí se suman.
+  for(const l of S.log)if(l.check&&l.key&&l.date<=day){
+    const prev=checked.get(l.key);
+    if(!prev||planMinutes(l.min)>planMinutes(prev.min))checked.set(l.key,l);
+  }
+  for(const l of S.log){
+    if(l.date>day||(l.check&&l.key&&checked.get(l.key)!==l))continue;
+    const m=planMinutes(l.min);
+    if(l.date===day){
+      logged+=m;
+      if(l.eventId&&!l.key)unkeyedToday.set(l.eventId,(unkeyedToday.get(l.eventId)||0)+m);
+    }
+    if(l.key)byKey.set(l.key,(byKey.get(l.key)||0)+m);
+    if(m&&l.key!==l.date+'|r-'+l.subj&&(!recent.has(l.subj)||recent.get(l.subj)<l.date))recent.set(l.subj,l.date);
+    if(!l.eventId)continue;
+    if(!byEvent.has(l.eventId))byEvent.set(l.eventId,{all:0,byDate:new Map(),last:null});
+    const e=byEvent.get(l.eventId);
+    e.all+=m;e.byDate.set(l.date,(e.byDate.get(l.date)||0)+m);
+    if(m&&(!e.last||e.last<l.date))e.last=l.date;
+  }
+  return{day,byEvent,byKey,recent,logged,unkeyedToday,factors:new Map(),averages:new Map()};
+}
+function paceFactor(e,H){
+  const key=e.kind+'|'+e.subj;
+  if(H.factors.has(key))return H.factors.get(key);
+  let total=4,weight=4,count=0;
+  const oldest=addDays(H.day,-365),target=sb(e.subj).target;
+  const past=S.events.filter(x=>x.kind===e.kind&&x.subj===e.subj&&x.date<H.day&&x.date>=oldest&&
+    (x.kind==='tarea'?x.done:x.grade!=null)).sort((a,b)=>b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
+  for(const x of past){
+    const sessions=H.byEvent.get(x.id)?.byDate;
+    if(!sessions)continue;
+    const last=x.kind==='tarea'?H.day:x.date;
+    const actual=sum([...sessions].filter(([d])=>d<=last).map(([,m])=>m)),base=baseMinutes(x);
+    if(actual<Math.max(15,base*.25))continue;
+    const reached=x.kind==='tarea'||x.grade>=Math.max(5,target==null?5:target-.5);
+    const ratio=Math.max(reached ? .65 : 1,Math.min(1.6,actual/base));
+    const recency=1/(1+count/4);
+    total+=ratio*recency;weight+=recency;
+    if(++count===6)break;
+  }
+  const factor=total/weight;
+  H.factors.set(key,factor);return factor;
+}
+function planAverage(id,H){
+  if(!H.averages.has(id))H.averages.set(id,subjAvg(id));
+  return H.averages.get(id);
+}
+function needMin(e,H=studyHistory(today())){
+  if(Number.isFinite(+e.hours)&&+e.hours>0)return Math.min(Number.MAX_SAFE_INTEGER,Math.max(1,Math.round(e.hours*60)));
+  let factor=paceFactor(e,H);
+  if(e.kind==='examen'){
+    const target=sb(e.subj).target,avg=planAverage(e.subj,H);
+    const goal=target==null?0:Math.max(0,Math.min(.20,(target-(avg??7.5))*.05));
+    const topics=studyTopics(e),mastered=topics.filter(x=>x.done).length/(e.topicIds?.length||1);
+    factor*= (1+goal)*(1-.25*mastered);
+  }
+  return Math.max(5,Math.round(baseMinutes(e)*factor/5)*5);
+}
+// Ventana preferida. Se empieza antes si los plazos comparten más carga que tiempo libre.
 function windowDays(e,n){return e.kind==='tarea'?Math.min(7,Math.max(2,Math.ceil(n/60)+1)):Math.min(28,Math.max(4,Math.ceil(n/110)+2))}
-function prep(e){
-  const t=today(),n=needMin(e),all=evMins(e.id),before=sum(S.log.filter(l=>l.eventId===e.id&&l.date<t).map(l=>l.min));
-  const W=windowDays(e,n),start=addDays(e.date,-W),from=start>t?start:t;
-  // Solo cuentan los días en los que puedes estudiar
-  let days=0;for(let d=from;d<e.date;d=addDays(d,1))if(availOn(d)>0)days++;days=Math.max(1,days);
-  const quota=Math.max(0,n-before)/days;
-  return{n,all,W,start,from,days,quota,late:start<t&&quota>150}}
-function topicNames(e){const tp=S.topics[e.subj]||[];if(!e.topicIds||!e.topicIds.length)return null;const ns=e.topicIds.map(id=>tp.find(x=>x.id===id)?.t).filter(Boolean);return ns.length?ns:null}
+function prep(e,plan=viewPlan){
+  if(plan?.progress.has(e.id))return plan.progress.get(e.id);
+  const H=plan?.history||studyHistory(today()),n=needMin(e,H),all=H.byEvent.get(e.id)?.all||0;
+  return{n,all,left:Math.max(0,n-all),assigned:0,missing:0,first:null};
+}
 
-/* ====== Lo que se quedó sin hacer ======
-   Cada día se apunta qué bloques de exámenes y tareas tocaban (S.planSnap). Al abrir la app otro día se miran
-   los que no se marcaron y siguen pendientes: el plan ya los reparte solo (prep() recalcula la cuota de cada
-   día), así que solo hay que decírselo al usuario (S.missed), para que se fíe del plan. */
-function snapPlan(){const t=today(),sn=S.planSnap;
-  if(sn&&sn.day<t){const miss=(sn.blocks||[]).filter(b=>{const e=evById(b.ev);return !isDone(sn.day,b.key)&&e&&e.grade==null&&!e.done&&e.date>=t});
+// Reparto proporcional acotado, en minutos enteros. El resto va por orden de fracción y después por id.
+function shareStudy(entries,budget){
+  const result=[];
+  let pending=entries.filter(x=>x.limit>0);
+  budget=Math.min(budget,sum(pending.map(x=>x.limit)));
+  while(budget>0&&pending.length){
+    const weight=sum(pending.map(x=>x.limit*x.job.weight));
+    const shares=pending.map(x=>({...x,quota:budget*x.limit*x.job.weight/weight}));
+    const full=shares.filter(x=>x.quota>=x.limit);
+    if(full.length){
+      for(const x of full){result.push([x.job,x.limit]);budget-=x.limit}
+      const capped=new Set(full.map(x=>x.job));
+      pending=pending.filter(x=>!capped.has(x.job));continue;
+    }
+    const amounts=shares.map(x=>({...x,min:Math.floor(x.quota)}));
+    const rest=budget-sum(amounts.map(x=>x.min));
+    amounts.sort((a,b)=>(b.quota-b.min)-(a.quota-a.min)||a.job.event.id.localeCompare(b.job.event.id));
+    amounts.forEach((x,i)=>{const min=x.min+(i<rest?1:0);if(min)result.push([x.job,min])});
+    break;
+  }
+  return result;
+}
+function buildStudyPlan(events=upcoming()){
+  const day=today(),history=studyHistory(day),progress=new Map(),calendar=new Map(),groups=new Map();
+  const timer=S.timer?.day===day?S.timer:null;
+  const freeNow=Math.max(0,planMinutes(availOn(day))-history.logged),timerMin=planMinutes(timer?.min);
+  const reserved=Math.min(timerMin,freeNow);
+  const blocked=Math.min(freeNow,timerMin+pomoBreaks(timerMin,!!timer?.pomo)*POMO.rest);
+  let lastCutoff=null,activeStudy=0;
+  for(const event of events){
+    const p=prep(event,{history,progress}),task=event.kind==='tarea';
+    progress.set(event.id,p);
+    const deadline=task&&event.date<day?day:event.date;
+    const cutoff=task?deadline:addDays(deadline,-1);
+    if(p.left&&cutoff>=day&&(!lastCutoff||cutoff>lastCutoff))lastCutoff=cutoff;
+    const active=cutoff>=day&&timer?.eventId===event.id&&!timer.key?.endsWith('|hoy')?Math.min(p.left,reserved):0;
+    p.assigned=active;activeStudy+=active;if(active)p.first=day;
+    const left=p.left-active;
+    if(!left)continue;
+    const risk=task?1:gradeRisk(event.subj,planAverage(event.subj,history));
+    const weight=task?1:risk*(.85+.15*difficulty(event));
+    const job={event,p,left,weight,cutoff,last:history.byEvent.get(event.id)?.last||null,
+      start:addDays(deadline,-windowDays(event,p.n)),done:p.all+active};
+    if(!groups.has(cutoff))groups.set(cutoff,[]);
+    groups.get(cutoff).push(job);
+  }
+  let capacity=0;
+  for(let d=day;d<=(lastCutoff||day);d=addDays(d,1)){
+    const free=Math.max(0,planMinutes(availOn(d))-(d===day?history.logged+blocked:0));
+    capacity+=free;calendar.set(d,{free,end:capacity,study:[]});
+  }
+  // Cada plazo tiene acceso a toda la capacidad acumulada hasta su corte.
+  // Cuando falta tiempo se protege primero el plazo más cercano; dentro del mismo corte se comparte.
+  const deadlines=[...groups.keys()].sort(),shortages=[];
+  let committed=0;
+  for(const cutoff of deadlines){
+    const jobs=groups.get(cutoff),slots=calendar.get(cutoff)?.end||0;
+    const assigned=new Map(shareStudy(jobs.map(job=>({job,limit:job.left})),Math.max(0,slots-committed)));
+    for(const job of jobs){
+      const got=assigned.get(job)||0;
+      job.p.missing=job.left-got;job.left=got;committed+=got;
+      if(job.p.missing)shortages.push(job);
+    }
+  }
+  for(const [d,bin] of calendar){
+    if(!bin.free)continue;
+    let room=bin.free,due=0;
+    const shares=new Map(),eligible=[];
+    const assign=(selected,budget)=>{
+      for(const [job,min] of shareStudy(selected,budget)){
+        room-=min;shares.set(job,(shares.get(job)||0)+min);
+      }
+    };
+    for(const cutoff of deadlines){
+      if(cutoff<d||!room)continue;
+      const jobs=groups.get(cutoff).filter(job=>job.left>0);
+      eligible.push(...jobs);
+      due+=sum(jobs.map(job=>job.left));
+      const after=calendar.get(cutoff).end-bin.end;
+      // Reserva hoy lo que sería imposible encajar después, incluso para los plazos más lejanos.
+      const mandatory=due-after-(bin.free-room);
+      if(mandatory>0)assign(eligible.map(job=>({job,limit:job.left-(shares.get(job)||0)})),Math.min(room,mandatory));
+    }
+    if(room)assign(eligible.filter(job=>d>=job.start).map(job=>{
+      const spread=bin.free/(bin.free+calendar.get(job.cutoff).end-bin.end);
+      const pace=Math.min(job.left,Math.max(10,Math.round(job.left*spread)));
+      return{job,limit:pace-(shares.get(job)||0)};
+    }),room);
+    const ordered=[...shares].sort(([a],[b])=>a.cutoff.localeCompare(b.cutoff)||b.weight-a.weight||a.event.id.localeCompare(b.event.id));
+    for(const [job,min] of ordered){
+      bin.study.push(...studyBlocks(job,d,min));
+      job.done+=min;job.left-=min;job.last=d;job.p.assigned+=min;job.p.first||=d;
+    }
+  }
+  return{day,history,progress,calendar,timer,reserved,blocked,shortages,available:(lastCutoff?capacity:0)+activeStudy,
+    needed:sum([...progress.values()].map(p=>p.left))};
+}
+// Los bloques del plan caben enteros entre descansos del temporizador.
+const studyBlockLimit=()=>S.pomo?Math.min(50,POMO.work+9):50;
+function studyBlocks(job,day,min){
+  const e=job.event,d=diff(day,e.date),topics=studyTopics(e).sort((a,b)=>Number(!!a.done)-Number(!!b.done));
+  const count=e.topicIds?.length||Math.max(1,planMinutes(e.temas)),result=[];
+  const tasks=TASKS[e.subj]||TASKS[ALIAS[e.subj]]||(isESO()?TASKS._eso:TASKS._);
+  const n=Math.ceil(min/studyBlockLimit()),size=Math.ceil(min/n);
+  for(let i=0,left=min;left>0;i++){
+    const blockMin=Math.min(size,left);
+    const progress=(job.done+min-left)/job.p.n,ti=Math.min(count-1,Math.floor(progress*count));
+    const topic=topics[ti]?.t||(count>1?'Tema '+(ti+1)+' de '+count:'');
+    const gap=job.last?diff(job.last,day):0;
+    let task='Avanzar: '+e.title;
+    if(e.kind==='examen'){
+      if(d===1&&progress>=.45)task='Recupera de memoria lo esencial y corrige errores';
+      else if(i===0&&gap>=2&&progress>=.15)task='Repaso espaciado: responde de memoria y comprueba tus respuestas';
+      else if(blockMin>=25&&d<=4&&progress>=.55)task=tasks[2]+' y corrección';
+      else if(progress<.2)task='Prepara el tema y explícalo sin mirar';
+      else task=tasks[1]+' sin mirar las soluciones';
+    }
+    const due=d<0?'Entrega atrasada':(e.kind==='examen'?'Examen ':'Entrega ')+inDays(d);
+    result.push({subj:e.subj,eventId:e.id,min:blockMin,task,info:[topic,due].filter(Boolean).join(' · ')});
+    left-=blockMin;
+  }
+  return result;
+}
+
+/* ====== Bloques visibles de un día ====== */
+let viewPlan=null;
+function planFor(day,plan=viewPlan||buildStudyPlan()){
+  const avail=planMinutes(availOn(day)),current=day===plan.day;
+  const logged=current?plan.history.logged:0,reserved=current?plan.reserved:0;
+  const saved=new Map((S.planSnap?.day===day?S.planSnap.blocks||[]:[]).map(b=>[b.key,b]));
+  const done=new Set(S.planDone[day]||[]);
+  const timer=current?plan.timer:null;
+  const used=key=>done.has(key)||plan.history.byKey.has(key)||key===timer?.key;
+  const study=plan.calendar.get(day)?.study||[],blocks=[];
+  const nextIndex=new Map();
+  for(const b of study){
+    let i=nextIndex.get(b.eventId)||0,key;
+    do{key=day+'|'+b.eventId+'|'+i++}while(used(key));
+    nextIndex.set(b.eventId,i);blocks.push({...b,key});
+  }
+  let free=Math.max(0,avail-logged-(current?plan.blocked:0)-sum(study.map(b=>b.min)));
+  function review(key,subj,eventId,min,task,info){
+    if(used(key)||free<min)return;
+    blocks.push({key,subj,eventId,min,task,info,optional:true});free-=min;
+  }
+  if(day>=plan.day&&free>=10){
+    const exams=S.events.filter(e=>e.kind==='examen'&&e.date===day&&e.grade==null&&!e.done&&(!current||!examOver(e))&&
+      !used(day+'|'+e.id+'|hoy')&&!plan.history.byEvent.get(e.id)?.byDate.get(day)&&timer?.eventId!==e.id)
+      .sort((a,b)=>gradeRisk(b.subj,planAverage(b.subj,plan.history))-gradeRisk(a.subj,planAverage(a.subj,plan.history))||a.id.localeCompare(b.id));
+    const reviewCount=Math.min(exams.length,Math.floor(free/10));
+    for(const [i,e] of exams.slice(0,reviewCount).entries())
+      review(day+'|'+e.id+'|hoy',e.subj,e.id,Math.min(15,Math.floor(free/(reviewCount-i))),
+        'Repaso antes del examen: recuerda las ideas clave sin mirar','Examen hoy · repaso breve');
+    const busy=new Set([...blocks.map(b=>b.subj),...(timer?[timer.subj]:[])]),classes=new Set(classesOn(day));
+    for(const s of SUBJ()){
+      const last=plan.history.recent.get(s.id),age=last?diff(last,day):null;
+      if(busy.has(s.id)||age===0||(!classes.has(s.id)&&![1,3,7].includes(age)))continue;
+      review(day+'|r-'+s.id,s.id,null,Math.min(20,free,studyBlockLimit()),
+        classes.has(s.id)?'Repaso de clase: explícalo sin mirar':'Repaso espaciado: preguntas de memoria y corrección',
+        classes.has(s.id)?'Visto hoy en clase':'Vuelve a lo que ya estudiaste');
+      if(free<10)break;
+    }
+  }
+  if(timer?.key&&!done.has(timer.key))blocks.unshift({key:timer.key,subj:timer.subj,eventId:timer.eventId,
+    min:reserved,task:timer.task,info:'Sesión en marcha',active:true,optional:!timer.eventId||timer.key.endsWith('|hoy')});
+  const unkeyed=current?new Map(plan.history.unkeyedToday):new Map();
+  for(const key of done){
+    const b=saved.get(key),[,id,part]=key.split('|');
+    const eventId=b?.ev??(part!=null?id:null),event=eventId?evById(eventId):null;
+    const free=unkeyed.get(eventId)||0,credit=Math.min(b?.min||0,free),keyed=plan.history.byKey.get(key);
+    const min=keyed??credit;
+    if(keyed==null&&credit>0)unkeyed.set(eventId,free-credit);
+    blocks.push({key,subj:b?.subj??event?.subj??id?.slice(2),eventId,min,
+      task:b?.task||(event?'Estudio: '+event.title:'Repaso completado'),info:'Completado',optional:b?.optional||part==='hoy'});
+  }
+  const pending=sum(blocks.filter(b=>!b.active&&!done.has(b.key)).map(b=>b.min));
+  return{blocks,total:Math.min(avail,logged+reserved)+pending,avail,logged,reserved,pending};
+}
+
+/* ====== Lo que se quedó sin hacer ====== */
+function snapPlan(plan=viewPlan||buildStudyPlan()){
+  const t=plan.day,sn=S.planSnap;
+  if(sn&&sn.day<t){
+    const pending=new Set(upcoming().map(e=>e.id));
+    const miss=(sn.blocks||[]).filter(b=>b.ev&&!b.optional&&!b.done&&!b.key.endsWith('|hoy')&&
+      !isDone(sn.day,b.key)&&pending.has(b.ev)).map(b=>{
+      const extra=Math.max(0,(plan.history.byKey.get(b.key)||0)-(b.logged||0));
+      return{...b,min:Math.max(0,b.min-extra)};
+    }).filter(b=>b.min>0);
     S.missed=miss.length?{day:t,from:sn.day,n:miss.length,min:sum(miss.map(b=>b.min)),subjs:[...new Set(miss.map(b=>b.subj))]}:null;
-    for(const k in S.planAt)if(k.slice(0,10)<addDays(t,-14))delete S.planAt[k]}
-  const nw={day:t,blocks:planFor(t).blocks.filter(b=>b.eventId).map(b=>({key:b.key,ev:b.eventId,subj:b.subj,min:b.min}))};
-  if(JSON.stringify(nw)!==JSON.stringify(sn)){S.planSnap=nw;save()}}
+  }
+  const nw={day:t,blocks:planFor(t,plan).blocks.map(b=>({key:b.key,ev:b.eventId,subj:b.subj,min:b.min,
+    task:b.task,optional:!!b.optional,done:isDone(t,b.key),logged:plan.history.byKey.get(b.key)||0}))};
+  if(JSON.stringify(nw)!==JSON.stringify(sn)){S.planSnap=nw;save()}
+}
 function vMissed(){const M=S.missed,t=today();if(!M||M.day!==t||M.seen)return '';
   const when=diff(M.from,t)===1?'Ayer':'El '+WDL[parse(M.from).getDay()],ns=M.subjs.map(id=>sb(id)?.name).filter(Boolean);
   const names=ns.length>2?ns.slice(0,2).join(', ')+` y ${ns.length-2} más`:ns.join(' y ');
   return `<div class="missed">${ic('cal','s')}<div style="flex:1;min-width:0"><b>${when} ${M.n===1?'quedó 1 bloque':`quedaron ${M.n} bloques`} sin hacer</b>
-    <span>${names?h(names)+' · ':''}${fmtMin(M.min)}. Ya ${M.n===1?'lo he':'los he'} repartido en los próximos días antes de cada examen; no tienes que hacer nada.</span></div>
+    <span>${names?h(names)+' · ':''}${fmtMin(M.min)}. El plan se ha recalculado con el tiempo que tienes.</span></div>
     <button class="navb" data-act="missedOk" aria-label="Entendido">${ic('x','s')}</button></div>`}
 
-/* ====== Generador del plan diario ====== */
-// Cuánto te juegas en una materia según tu media: por debajo de 7,5 sube la prioridad (hasta ×1,35 con
-// suspensos) y con notas altas baja un poco (×0,85 con un 9). Si no llegas a tu objetivo, sube algo más.
-// Sin notas todavía no cambia nada.
-function gradeRisk(id){const a=subjAvg(id);if(a==null)return 1;const t=sb(id)?.target;
-  let r=1+Math.max(-.15,Math.min(.35,(7.5-a)/10));if(t!=null&&a<t)r+=Math.min(.15,(t-a)/10);return Math.min(1.45,r)}
-function planFor(day){
-  const t=today(),avail=availOn(day),blocks=[];
-  const evs=S.events.filter(e=>e.grade==null&&!e.done&&e.date>day).sort((a,b)=>a.date<b.date?-1:1);
-  for(const e of evs){if(!avail)break;
-    const p=prep(e);if(day<p.from)continue;
-    let q=Math.min(300,p.quota);if(q<=0)continue;
-    q=Math.max(15,Math.round(q/5)*5);
-    const nb=Math.ceil(q/60),d=diff(day,e.date),ph=e.kind==='tarea'?-1:d>7?0:d>3?1:d>1?2:3;
-    const frac=p.n?Math.min(.99,(p.all+Math.max(0,diff(t,day))*p.quota)/p.n):0;
-    const tps=topicNames(e),T=tps?tps.length:(e.temas||1),list=TASKS[e.subj]||TASKS[ALIAS[e.subj]]||(isESO()?TASKS._eso:TASKS._);
-    // Importancia: cuanto más cerca, más fuerte, más atrasado y peor vayas en la materia, antes va
-    const rk=e.kind==='examen'?gradeRisk(e.subj):1,prio=(e.kind==='examen'?LV[e.level||'normal'].m*3:2.5)/Math.max(1,d)*(p.late?1.3:1)*rk,
-      av=rk>=1.15?subjAvg(e.subj):null;
-    for(let j=0;j<nb;j++){
-      const ti=(Math.floor(frac*T)+j)%T,tl=tps?tps[ti]:(T>1?`Tema ${ti+1} de ${T}`:'');
-      const task=ph<0?'Avanzar y terminar: '+e.title:list[Math.min(3,ph+(ph<2?j%2:0))];
-      blocks.push({key:`${day}|${e.id}|${j}`,subj:e.subj,min:Math.max(15,Math.round(q/nb/5)*5),eventId:e.id,task,prio,
-        info:[tl,`${e.kind==='examen'?'Examen':'Entrega'} ${inDays(d)}`,av!=null?`tu media aquí es ${fmtAvg(av)}`:''].filter(Boolean).join(' · ')})}}
-  // El mismo día del examen: solo un repaso corto antes de hacerlo (mientras no haya pasado)
-  for(const e of S.events.filter(e=>avail&&e.kind==='examen'&&e.grade==null&&e.date===day&&!(day===t&&examOver(e))))
-    blocks.push({key:`${day}|${e.id}|hoy`,subj:e.subj,min:15,eventId:e.id,task:'Repaso rápido antes del examen: esquema y fórmulas clave',prio:99,info:'Examen hoy · sin agobios, solo refrescar'});
-  blocks.sort((a,b)=>b.prio-a.prio);
-  const used=sum(blocks.map(b=>b.min)),free=avail-used,dn=Math.floor(parse(day)/864e5);
-  if(free>=20){
-    // Primero se repasa lo que has dado ese día en clase
-    const busy=new Set(blocks.map(b=>b.subj)),m=minsBy(addDays(day,-10),addDays(day,-1)),cls=new Set(classesOn(day));
-    const pool=SUBJ().map((s,i)=>({id:s.id,k:(cls.has(s.id)?-1e6:0)+(m[s.id]||0)*10-(gradeRisk(s.id)-1)*400+((i+dn)%SUBJ().length)})).filter(o=>!busy.has(o.id)).sort((a,b)=>a.k-b.k);
-    const n=Math.min(pool.length,free>=70?2:1);
-    for(let i=0;i<n;i++){const c=cls.has(pool[i].id);blocks.push({key:`${day}|r-${pool[i].id}`,subj:pool[i].id,min:Math.min(45,Math.round(free/n/5)*5),eventId:null,
-      task:(c?'Repasar lo de hoy en clase: ':'Repaso espaciado: ')+REV[(dn+i)%3],info:c?'Lo has dado hoy en clase':'Mantener fresco lo ya visto'})}}
-  return{blocks,total:sum(blocks.map(b=>b.min)),avail,over:used>avail+10}}
+function vStudyShortage(plan,detail=false){
+  if(!plan.shortages.length)return '';
+  const first=plan.shortages[0],expired=first.cutoff<plan.day||first.event.date<plan.day;
+  const exam=first.event.kind==='examen',missing=sum(plan.shortages.map(j=>j.p.missing));
+  const hint=expired?(exam?'Para el examen de hoy, repasa solo las ideas clave si te queda un hueco.':'Pide un nuevo plazo para la entrega atrasada si lo necesitas.')
+    :`Busca un hueco antes ${exam?'del':'de la entrega del'} ${dShort(first.event.date)} o prioriza los temas y las tareas más importantes.`;
+  return `<div class="warnbox">${ic('alert','s')}<div style="min-width:0;overflow-wrap:anywhere"><b>Faltan ${fmtMin(missing)} para cubrir lo pendiente.</b>
+    ${detail?`<div style="margin-top:4px">${plan.shortages.slice(0,3).map(j=>`${h(j.event.title)} · ${dShort(j.event.date)} · faltan ${fmtMin(j.p.missing)}`).join('<br>')}${plan.shortages.length>3?`<br>Y ${plan.shortages.length-3} más`:''}</div>`:''}
+    <div style="margin-top:4px">${hint}${!expired&&plan.shortages.some(j=>j.event.kind==='tarea')?' Si puedes, pide más plazo para una entrega.':''}</div>
+    <button class="link left small" style="margin:4px 0 0" data-act="availedit">Ajustar mi tiempo</button></div></div>`
+}
 
 /* ====== Cabecera ====== */
 function vTop(){
@@ -1425,18 +1651,18 @@ function obFinish(){
 
 /* ====== INICIO ====== */
 function vInicio(){
-  const t=today(),P=planFor(t),bl=P.blocks,done=bl.filter(b=>isDone(t,b.key)).length,next=bl.find(b=>!isDone(t,b.key));
+  const t=today(),plan=viewPlan||buildStudyPlan(),P=planFor(t,plan),bl=P.blocks,done=bl.filter(b=>isDone(t,b.key)).length,next=bl.find(b=>!isDone(t,b.key));
   let o='<div class="card">';
-  if(!bl.length)o+=`<div class="eyebrow">Hoy · tu plan</div><div class="big">Hoy toca descansar</div><div class="mut">No hay nada que preparar y no tienes tiempo asignado hoy. Puedes cambiarlo en Plan.</div>`;
+  if(!bl.length)o+=`<div class="eyebrow">Hoy · tu plan</div><div class="big">${P.avail?'Nada más para hoy':'Hoy toca descansar'}</div><div class="mut">${P.avail?(P.logged?`Ya has registrado ${fmtMin(P.logged)} de estudio.`:'Puedes ver los próximos días en Plan.'):'Puedes cambiar tu tiempo disponible en Plan.'}</div>`;
   else if(!next)o+=`<div class="eyebrow">Hoy · tu plan</div><div class="big">Plan de hoy completado ✓</div><div class="mut">Buen trabajo. Si te apetece, haz una sesión libre desde el botón +.</div>`;
-  else{const s=sb(next.subj),m=next.eventId?evMins(next.eventId):0;
+  else{const s=sb(next.subj),m=plan.history.byEvent.get(next.eventId)?.all||0;
     o+=`<div class="eyebrow">Hoy · tu plan</div>
-    <div class="meta"><span class="dot" style="background:${col(s)}"></span>${h(s.name)} · ${next.min} min</div>
+    <div class="meta"><span class="dot" style="background:${col(s)}"></span>${h(s.name)}${next.min?' · '+fmtMin(next.min):''}</div>
     <div class="big">${h(next.task)}</div>
     <div class="mut" style="margin-bottom:20px">${h(next.info)}${next.eventId?' · '+(m?`llevas ${fmtMin(m)}`:'sin tocar todavía'):''}</div>
-    <button class="btn" data-act="start" data-k="${h(next.key)}">${ic('play')} Empezar · ${next.min} min</button>`}
+    <button class="btn" data-act="${next.active?'timeropen':'start'}" data-k="${h(next.key)}">${ic('play')} ${next.active?'Volver al temporizador':'Empezar · '+fmtMin(next.min)}</button>`}
   if(bl.length)o+=`<button class="link" data-act="tab" data-t="plan">Plan de hoy: ${done} de ${bl.length} · ${fmtMin(P.total)} ${ic('right','s')}</button>`;
-  if(P.over)o+=`<div class="warnbox">${ic('alert','s')}<div>Hoy necesitas <b>${fmtMin(P.total)}</b> y tenías ${fmtMin(P.avail)} libres: hay un examen cerca con mucho contenido. Si no llegas, lo que falte se reparte en los días siguientes. <button class="link left" style="display:inline;margin:0;font-size:13.5px" data-act="availedit">Cambiar mi tiempo libre</button></div></div>`;
+  o+=vStudyShortage(plan);
   o+='</div>';
   o+=vMissed();
   o+=vGuide();
@@ -1626,7 +1852,7 @@ let schedEd=1;
 // para esa sesión, que luego se tachan en el temporizador. SES es el borrador; la duración se recuerda (S.sesMin).
 let SES={subj:null,goals:[]};
 // Descansos que caerían en una sesión de m minutos (con los descansos activados)
-const pomoBreaks=m=>S.pomo?Math.max(0,Math.floor((m-10)/POMO.work)):0;
+const pomoBreaks=(m,on=S.pomo)=>on?Math.max(0,Math.floor((m-10)/POMO.work)):0;
 function sesEndTxt(m){const nb=pomoBreaks(m),d=new Date(Date.now()+(m+nb*POMO.rest)*60000);
   return `Terminas a las <b>${d.getHours()}:${String(d.getMinutes()).padStart(2,'0')}</b>${nb?` · con ${nb} ${nb===1?'descanso':'descansos'}`:''}`}
 function vSes(){
@@ -1653,7 +1879,10 @@ let ADD=null;
 const subjEvs=id=>upcoming().filter(e=>e.subj===id);
 // Marca como hechos los bloques de hoy de ese examen que cubren esos minutos (con el 60 %, como el temporizador)
 function creditToday(evId,min){if(!evId)return 0;const t=today();let n=0;
-  for(const b of planFor(t).blocks.filter(b=>b.eventId===evId&&!isDone(t,b.key))){if(min<b.min*.6)break;markDone(t,b.key);min-=b.min;n++}
+  for(const b of planFor(t).blocks.filter(b=>b.eventId===evId&&!b.active&&!isDone(t,b.key))){
+    if(min<b.min*.6)break;
+    markDone(t,b.key);min-=b.min;n++;
+  }
   return n}
 function openAdd(){
   if(!ADD){const s=isSubj(SES.subj)?SES.subj:SUBJ()[0].id;ADD={subj:s,min:60,day:0,date:addDays(today(),-2),ev:subjEvs(s)[0]?.id||''}}
@@ -1679,7 +1908,7 @@ function vClase(){
   if(!graded().length&&!Object.values(S.topics).some(x=>x.length))o+=`<div class="tiphint">${ic('book','s')}<span>Toca una materia para ver cómo vas, apuntar su temario y guardar apuntes.</span></div>`;
   for(const s of SUBJ()){const a=subjAvg(s.id),n=subjGrades(s.id).length,nx=upcoming().find(e=>e.subj===s.id),tp=S.topics[s.id]||[],td=tp.filter(x=>x.done).length;
     let prep_='';if(nx){const p=prep(nx),f=Math.min(1,p.all/p.n);
-      prep_=`<div style="margin-top:12px"><div class="between small"><span>${nx.kind==='examen'?'Preparación del examen':'Tarea'} · ${h(nx.title)}</span><span class="mut">${Math.round(f*100)} %</span></div><div class="bar" style="margin-top:5px"><i style="width:${f*100}%;background:${col(s)}"></i></div><div class="mut small" style="margin-top:5px">${fmtMin(p.all)} de ~${fmtMin(p.n)} · ${nx.date===t?(nx.kind==='examen'?'es hoy, ¡suerte!':'se entrega hoy'):`ritmo ${fmtMin(p.quota)}/día`}</div></div>`}
+      prep_=`<div style="margin-top:12px"><div class="between small"><span>${nx.kind==='examen'?'Preparación del examen':'Tarea'} · ${h(nx.title)}</span><span class="mut">${Math.round(f*100)} %</span></div><div class="bar" style="margin-top:5px"><i style="width:${f*100}%;background:${col(s)}"></i></div><div class="mut small" style="margin-top:5px">${fmtMin(p.all)} de ~${fmtMin(p.n)}${p.left?` · ${fmtMin(p.assigned)} en el plan`:''}${p.missing?` · <span class="warnc">faltan ${fmtMin(p.missing)}</span>`:''}</div></div>`}
     o+=`<div class="card tight tap" data-act="subj" data-id="${s.id}"><div class="row"><span class="letter" style="background:${col(s)}">${h(s.name[0])}</span>
      <div style="flex:1;min-width:0"><div class="ell" style="font-weight:700;font-size:16.5px">${h(s.name)}</div><div class="mut small">${a!=null?`Media ${fmtAvg(a)} · ${n} ${n===1?'nota':'notas'}`:'Sin notas aún'} · ${fmtMin(m[s.id]||0)} esta semana</div></div>
      ${nx?`<span class="pill ${diff(t,nx.date)<=3?'hot':'blue'}">${inDays(diff(t,nx.date))}</span>`:''}</div>
@@ -1716,34 +1945,35 @@ function openSubj(id){
 // Debajo: el día elegido, con su tiempo libre editable ahí mismo; luego exámenes y estadísticas.
 let planSel=null;
 function vPlan(){
-  const t=today();if(!planSel||planSel<t||diff(t,planSel)>6)planSel=t;
-  const days=[...Array(7)].map((_,i)=>addDays(t,i)),plans=days.map(planFor);
-  const mx=Math.max(60,...plans.map(p=>Math.max(p.total,p.avail)));
-  const wkTot=sum(plans.map(p=>p.total)),wkAv=sum(plans.map(p=>p.avail)),overDays=plans.filter(p=>p.over).length;
+  const t=today(),plan=viewPlan||buildStudyPlan();if(!planSel||planSel<t||diff(t,planSel)>6)planSel=t;
+  const days=[...Array(7)].map((_,i)=>addDays(t,i)),plans=days.map(d=>planFor(d,plan));
+  const mx=Math.max(60,...plans.map(p=>p.avail));
+  const wkTot=sum(plans.map(p=>p.total)),wkAv=sum(plans.map(p=>p.avail));
   const si=days.indexOf(planSel),P=plans[si],w=parse(planSel).getDay(),isEx=S.exc[planSel]!=null;
   let o=`<div class="card"><div class="between" style="align-items:flex-start"><div><div class="eyebrow">Próximos 7 días</div>
      <div class="num" style="font-size:42px;margin-top:10px">${fmtMin(wkTot)}</div>
-     <div class="mut small" style="margin-top:6px">de estudio · tienes ${fmtMin(wkAv)} libres${overDays?` · <span class="warnc">${overDays} ${overDays===1?'día pide':'días piden'} más</span>`:''}</div></div>
+     <div class="mut small" style="margin-top:6px">de estudio · ${fmtMin(wkAv)} de tiempo libre</div></div>
      <button class="btn sm ghost" style="white-space:nowrap;flex:none" data-act="availedit">${ic('clock','s')} Mi tiempo</button></div>
    <div class="wk">${days.map((d,i)=>{const p=plans[i],dd=parse(d);return `<button class="wkd ${d===planSel?'on':''}" data-act="psel" data-d="${d}" aria-label="${dLong(d)}">
      <span class="mut small">${i===0?'Hoy':'DLMXJVS'[dd.getDay()]}${S.exc[d]!=null?'<span class="warnc">•</span>':''}</span><b>${dd.getDate()}</b>
-     <span class="wkbar"><i class="av" style="height:${p.avail/mx*100}%"></i><i class="pl ${p.over?'over':''}" style="height:${p.total/mx*100}%"></i></span>
-     <span class="small ${p.over?'warnc':'mut'}">${p.total?fmtShort(p.total):'—'}</span></button>`}).join('')}</div>
-   <div class="row mut small" style="gap:14px"><span class="row" style="gap:6px"><span class="dot" style="background:var(--acc)"></span>estudio</span><span class="row" style="gap:6px"><span class="dot" style="background:var(--free)"></span>tiempo libre</span><span class="row" style="gap:6px"><span class="dot" style="background:var(--warn)"></span>se pasa</span></div></div>`;
+     <span class="wkbar"><i class="av" style="height:${p.avail/mx*100}%"></i><i class="pl" style="height:${p.total/mx*100}%"></i></span>
+     <span class="small mut">${p.total?fmtShort(p.total):'—'}</span></button>`}).join('')}</div>
+   <div class="row mut small" style="gap:14px"><span class="row" style="gap:6px"><span class="dot" style="background:var(--acc)"></span>estudio</span><span class="row" style="gap:6px"><span class="dot" style="background:var(--free)"></span>tiempo libre</span></div>
+   ${plan.needed?`<div class="mut small" style="margin-top:12px">Hasta los plazos pendientes: ${fmtMin(plan.needed)} por estudiar · ${fmtMin(plan.available)} disponibles</div>`:''}
+   ${vStudyShortage(plan,true)}</div>`;
   if(si===0)o+=vMissed();
   // Día elegido
   const done=P.blocks.filter(b=>isDone(planSel,b.key)).length;
   o+=`<div class="card"><div class="between"><div style="font-weight:800;font-size:18px">${si===0?'Hoy':si===1?'Mañana':dLong(planSel)}</div><span class="small mut">${P.blocks.length?`${done} de ${P.blocks.length} hechos`:''}</span></div>
-   <div class="freebar"><div><div class="small mut">Tiempo libre ${si===0?'hoy':'este día'}${isEx?' · <span class="warnc">solo este día</span>':''}</div><b>${fmtMin(P.avail)}</b> <span class="small ${P.over?'warnc':'mut'}">· plan ${fmtMin(P.total)}</span></div>
+   <div class="freebar"><div><div class="small mut">Tiempo libre ${si===0?'hoy':'este día'}${isEx?' · <span class="warnc">solo este día</span>':''}</div><b>${fmtMin(P.avail)}</b> <span class="small mut">· ${fmtMin(P.pending)} por hacer${P.logged?` · ${fmtMin(P.logged)} registrados`:''}</span></div>
      <div class="row" style="gap:6px"><button class="btn icon ghost" style="background:var(--bg)" data-act="exc" data-day="${planSel}" data-d="-15" aria-label="Menos tiempo este día">−</button><button class="btn icon ghost" style="background:var(--bg)" data-act="exc" data-day="${planSel}" data-d="15" aria-label="Más tiempo este día">+</button></div></div>
    <div class="row small" style="gap:8px;flex-wrap:wrap;margin:4px 0 10px">
      ${P.avail>0?`<button class="link left small minib" data-act="excoff" data-day="${planSel}">Este día no puedo estudiar</button>`:''}
      ${isEx?`<button class="link left small minib" data-act="excdel" data-day="${planSel}">Volver a lo normal (${fmtMin(S.avail[w])})</button>`:''}
      <button class="link left small minib" style="color:var(--mut)" data-act="availedit">Cambiar todos los ${WDL[w]+(w===0||w===6?'s':'')}</button></div>
-   ${P.over?`<div class="warnbox" style="margin-top:6px">${ic('alert','s')}<div>Este día el plan pide ${fmtMin(P.total-P.avail)} más de lo que tienes libre porque hay un examen cerca. Si no llegas, lo que falte se reparte en los días siguientes.</div></div>`:''}
-   ${P.blocks.length?`<div class="mut small" style="margin:4px 0 2px">Ordenado de más a menos importante</div>`+P.blocks.map((b,i)=>{const s=sb(b.subj),dn=isDone(planSel,b.key);return `<div class="item">${si===0?`<button class="check ${dn?'on':''}" data-act="tick" data-k="${h(b.key)}" data-d="${planSel}" aria-label="Hecho">${dn?ic('check','s'):''}</button>`:''}
-      <div style="flex:1;min-width:0"><div style="font-weight:600;${dn?'color:var(--mut);text-decoration:line-through':''}"><span style="color:${dn?'var(--mut)':i===0?'var(--acc2)':'var(--mut)'};font-weight:800">${i+1}.</span> ${h(b.task)}</div><div class="mut small ell">${i===0&&!dn&&b.eventId?'<span class="pill hot" style="padding:2px 7px;font-size:11.5px;margin-right:6px">Prioridad</span>':''}<span class="dot" style="background:${col(s)};width:7px;height:7px"></span> ${h(s.name)} · ${b.min} min · ${h(b.info)}</div></div>
-      ${si===0&&!dn?`<button class="btn icon" data-act="start" data-k="${h(b.key)}" aria-label="Empezar">${ic('play','s')}</button>`:''}</div>`}).join('')
+   ${P.blocks.length?P.blocks.map((b,i)=>{const s=sb(b.subj),dn=isDone(planSel,b.key);return `<div class="item">${si===0&&!b.active?`<button class="check ${dn?'on':''}" data-act="tick" data-k="${h(b.key)}" data-d="${planSel}" aria-label="${dn?'Desmarcar bloque':'Marcar como hecho'}">${dn?ic('check','s'):''}</button>`:''}
+      <div style="flex:1;min-width:0"><div style="font-weight:600;${dn?'color:var(--mut);text-decoration:line-through':''}"><span style="color:${dn?'var(--mut)':i===0?'var(--acc2)':'var(--mut)'};font-weight:800">${i+1}.</span> ${h(b.task)}</div><div class="mut small ell"><span class="dot" style="background:${col(s)};width:7px;height:7px"></span> ${h(s.name)}${b.min?' · '+fmtMin(b.min):''} · ${h(b.info)}</div></div>
+      ${si===0&&!dn?`<button class="btn icon" data-act="${b.active?'timeropen':'start'}" data-k="${h(b.key)}" aria-label="${b.active?'Volver al temporizador':'Empezar'}">${ic('play','s')}</button>`:''}</div>`}).join('')
      :`<div class="empty">${P.avail?'Nada que preparar este día.':'Día libre: lo que tocaba se reparte en los demás días.'}</div>`}</div>`;
   // Exámenes y tareas
   const up=upcoming();
@@ -1755,7 +1985,7 @@ function vPlan(){
   o+=`<h2>Estudiado esta semana</h2><div class="card tight"><div class="between"><span class="mut">Total</span><b>${fmtMin(tot)}</b></div>
    ${studied.length?studied.sort((a,b)=>m[b.id]-m[a.id]).map(s=>`<div style="margin:10px 0"><div class="between small"><span>${h(s.name)}</span><span class="mut">${fmtMin(m[s.id])}</span></div><div class="bar" style="margin-top:5px"><i style="width:${m[s.id]/mx2*100}%;background:${col(s)}"></i></div></div>`).join('')
      :'<div class="mut small" style="margin-top:8px">Aún no has registrado estudio esta semana. Usa ▶ en un bloque para cronometrarlo.</div>'}</div>
-   <details class="how"><summary>¿Cómo se calcula el plan? ${ic('right','s')}</summary><div class="note" style="margin-top:6px">Cada examen tiene una carga = temas × horas por tema de esa materia × dificultad (ligero ×0,6, normal ×1, fuerte ×1,4, global ×2). Por ejemplo, Historia de España con 4 temas y "fuerte" son unas 17 h. Esas horas se reparten desde el día en que toca empezar (hasta 4 semanas antes) hasta la víspera, y si vas atrasado lo que falta se recalcula cada día. Lejos del examen toca esquema y teoría, a una semana ejercicios, a 2–3 días simulacro y la víspera repaso. El tiempo libre que sobra se usa para repasos.<br><br>El orden de cada día depende de lo cerca que esté el examen, de lo fuerte que sea, de si vas atrasado y de tu media en esa materia: si vas flojo (o por debajo de tu objetivo) sube en la lista, y si vas muy bien baja un poco.</div></details>`;
+   <details class="how"><summary>¿Cómo se calcula el plan? ${ic('right','s')}</summary><div class="note" style="margin-top:6px">Rumbo estima el tiempo con los temas, la dificultad, tus objetivos y lo que has tardado en trabajos parecidos. Si pones las horas a mano, usa esas horas. Descuenta lo estudiado y reparte lo que falta entre todos tus exámenes y entregas sin pasar de tu tiempo libre.<br><br>La preparación de exámenes acaba la víspera y las tareas se pueden hacer el día de entrega. Si falta tiempo, el plan protege los plazos más cercanos. Cuando hay margen, intercala práctica, preguntas de memoria y repasos separados.</div></details>`;
   return o}
 
 function openAvail(){
@@ -2009,13 +2239,19 @@ function renderTopicSel(){const el=$('#tpsel');if(!el)return;const tp=S.topics[F
 function updEst(){const box=$('#estbox');if(!box)return;
   const nc=nextClass(F.subj,today()),nxc=$('#nxc');
   if(nxc)nxc.innerHTML=nc?`<button class="link left small" style="margin:8px 0 0;font-size:13.5px" data-act="setdate" data-d="${nc}">Próxima clase de ${h(sb(F.subj).name)}: ${dLong(nc).toLowerCase()}</button>`:'';
-  const date=$('#evd').value||today(),fake={id:F.id||'_',kind:F.kind,subj:F.subj,temas:F.temas,level:F.level,hours:F.hours,date,w:F.w};
+  const t=today(),date=$('#evd').value||t,fake={id:F.id||'_',kind:F.kind,subj:F.subj,temas:F.temas,
+    topicIds:F.topicIds,level:F.level,hours:F.hours,date,w:F.w};
   // Lo que vale: si no lo pones, la parte que le toca entre los exámenes de su trimestre
   const wh=$('#evwh');if(wh){const W=weightOf({...fake,grade:0});$('#evw').placeholder=fmt(W.w,0)+' %';
     wh.textContent=F.w!=null?`% del ${trimOf(date)}º trimestre`:`% · si lo dejas vacío, vale lo mismo que los demás del ${trimOf(date)}º trimestre`}
-  const nd=F.kind==='examen'&&date>=today()?needTxt(fake):'';
-  const n=needMin(fake),W=windowDays(fake,n),start=addDays(date,-W),t=today(),from=start>t?start:t,days=Math.max(1,diff(from,date)),done=F.id?evMins(F.id):0,q=Math.max(0,n-done)/days;
-  box.innerHTML=(date<=t?(F.kind==='examen'?(date<t?'Este examen ya pasó: al guardarlo te pido la nota.':'Es hoy. Cuando acaben las clases te pediré la nota.'):date<t?'La fecha ya ha pasado.':'Es para hoy.'):`Necesitarás unas <b>${fmtMin(n)}</b> de estudio. ${start>t?`Empezarás el <b>${dShort(start)}</b> con`:`Hay que empezar ya: tocan`} unas <b>${fmtMin(q)}/día</b> hasta el examen.${start<t&&q>150?'<br><span class="warnc">Vas justo de tiempo; la próxima vez apúntalo antes.</span>':''}`)+(nd?'<br>'+nd+'.':'')}
+  const ex=F.kind==='examen',nd=ex&&date>=t?needTxt(fake):'',saved=F.id?evById(F.id):null;
+  const inPlan=saved?.grade==null&&!saved?.done&&(!ex||!examOver(fake));
+  const plan=inPlan?buildStudyPlan(upcoming().filter(e=>e.id!==fake.id).concat(fake)):null;
+  const p=prep(fake,plan);
+  const intro=ex&&date<t?'Este examen ya pasó. ':ex&&date===t?'El examen es hoy. ':!ex&&date<t?'La entrega está atrasada. ':'';
+  box.innerHTML=intro+`Tiempo estimado: <b>${fmtMin(p.n)}</b>.`+(p.all?` Ya has registrado ${fmtMin(p.all)}.`:'')+
+    (inPlan&&p.left?` En el plan caben <b>${fmtMin(p.assigned)}</b>${p.first?` desde ${p.first===t?'hoy':dShort(p.first)}`:''}.`:'')+
+    (p.missing?`<br><span class="warnc">Faltan ${fmtMin(p.missing)} con tu horario actual.</span>`:'')+(nd?'<br>'+nd+'.':'')}
 
 function openGrade(id,subj,auto){
   const e=id?evById(id):null;let eff=3;
@@ -2055,7 +2291,8 @@ function openAddSubj(){
 let timerInt=null,wake=null;
 const elapsed=()=>S.timer?S.timer.acc+(S.timer.paused?0:Date.now()-S.timer.start):0;
 function startTimer(b){if(S.timer){toast('Ya tienes una sesión en marcha');openTimer();return}
-  S.timer={id:uid(),key:b.key||null,day:today(),subj:b.subj,eventId:b.eventId||null,min:b.min,task:b.task,start:Date.now(),acc:0,paused:false,pomo:!!S.pomo,brks:0,brk:null,goals:b.goals||[]};save();openTimer()}
+  S.timer={id:uid(),key:b.key||null,day:today(),subj:b.subj,eventId:b.eventId||null,min:b.min,task:b.task,start:Date.now(),acc:0,paused:false,pomo:!!S.pomo,brks:0,brk:null,goals:b.goals||[]};
+  save();render();openTimer()}
 // Objetivos de la sesión dentro del temporizador: se tachan al tocarlos
 const tGoalsHtml=T=>(T.goals||[]).map((g,i)=>`<div class="item tgoal"><button class="check ${g.done?'on':''}" data-act="tgoal" data-i="${i}" aria-label="Hecho">${g.done?ic('check','s'):''}</button><div style="flex:1;min-width:0;overflow-wrap:anywhere;${g.done?'color:var(--mut);text-decoration:line-through':''}">${h(g.t)}</div></div>`).join('');
 // Descansos (si están activados): cada X min de estudio, Y de descanso (25 y 5 si no se cambian; se ajustan
@@ -2110,12 +2347,28 @@ function openTimer(){
     tw.classList.toggle('brk',br!=null);tw.classList.toggle('paused',!!T.paused&&br==null);tw.classList.toggle('done',rem<0&&br==null)};
   tick();timerInt=setInterval(tick,500);
   try{navigator.wakeLock?.request('screen').then(w=>{wake=w}).catch(()=>{})}catch(e){}}
-function markDone(day,key){const arr=S.planDone[day]=S.planDone[day]||[];if(!arr.includes(key))arr.push(key);S.planAt[key]=Date.now();
-  if(day===today()){const bl=planFor(day).blocks;if(bl.length&&bl.every(b=>arr.includes(b.key))&&!S.perfect[day]){S.perfect[day]=1;setTimeout(()=>toast('Día perfecto: has completado todo el plan'),2800)}}}
+function markDone(day,key){const arr=S.planDone[day]=S.planDone[day]||[];if(!arr.includes(key))arr.push(key);S.planAt[key]=Date.now()}
+function checkPerfect(day){
+  if(day!==today()||S.perfect[day]||!S.planDone[day]?.length)return;
+  if(planFor(day).blocks.every(b=>isDone(day,b.key))){
+    S.perfect[day]=1;setTimeout(()=>toast('Día perfecto: has completado todo el plan'),2800);
+  }
+}
 // Al desmarcar un bloque se deshace lo que sumó al marcarlo: su último apunte de estudio y su XP (minutos + 15).
 // Si no hay esa XP, el bloque se marcó de otra forma (sesión libre o tiempo añadido) y ese tiempo se queda.
 // Se apunta en S.del para que la sincronización no lo devuelva. Devuelve la XP quitada.
-function undoBlock(k){const l=[...S.log].reverse().find(x=>x.key===k);if(!l)return 0;
+function undoBlock(k){
+  const marked=S.log.filter(l=>l.key===k&&l.blockXP);
+  if(marked.length){
+    let xp=0;
+    for(const l of marked){
+      const x=S.xpLog.find(x=>x.id===l.blockXP);
+      if(x){xp+=x.v;tomb('xp:'+x.id);S.xpLog=S.xpLog.filter(y=>y!==x)}
+      tomb('log:'+logKey(l));
+    }
+    S.log=S.log.filter(l=>!marked.includes(l));return xp;
+  }
+  const l=[...S.log].reverse().find(x=>x.key===k);if(!l)return 0;
   const v=l.min+15,xs=[...S.xpLog].reverse(),x=xs.find(y=>y.v===v&&y.d===l.date)||xs.find(y=>y.v===v);if(!x)return 0;
   S.log=S.log.filter(y=>y!==l);tomb('log:'+logKey(l));
   S.xpLog=S.xpLog.filter(y=>y!==x);tomb('xp:'+x.id);
@@ -2129,12 +2382,15 @@ function openOverTimer(m){const T=S.timer;onYes=null;onNo=()=>openTimer();
    <button class="btn ghost" data-act="no">Seguir con la sesión</button>
    <button class="link" style="color:var(--mut)" data-act="tcancel">Descartar sesión</button></div>`)}
 function finishTimer(mm){
-  const T=S.timer,m=mm||Math.max(1,Math.round(elapsed()/60000));
-  S.log.push({id:uid(),date:T.day||today(),subj:T.subj,min:m,eventId:T.eventId,key:T.key});
-  let xp=m;if(T.key&&m>=T.min*0.6){markDone(T.day,T.key);xp+=15}
-  else if(!T.key&&T.eventId&&T.day===today())xp+=15*creditToday(T.eventId,m);
+  const T=S.timer,m=mm||Math.max(1,Math.round(elapsed()/60000)),day=T.day||today(),xpId=uid();
+  const done=T.key&&m>=T.min*.6&&!isDone(day,T.key);
+  endTimer();
+  const credited=!T.key&&day===today()?creditToday(T.eventId,m):0;
+  const l={id:uid(),date:day,subj:T.subj,min:m,eventId:T.eventId,key:T.key};
+  if(done){markDone(day,T.key);l.blockXP=xpId}
+  S.log.push(l);if(done||credited)checkPerfect(day);
   const gs=T.goals||[],gd=gs.filter(g=>g.done).length;
-  endTimer();save();closeSheet();addXP(xp,`${fmtMin(m)} de ${sb(T.subj).name}`+(gs.length?` · ${gd} de ${gs.length} objetivos`:''));render()}
+  closeSheet();addXP(m+(done?15:credited*15),`${fmtMin(m)} de ${sb(T.subj).name}`+(gs.length?` · ${gd} de ${gs.length} objetivos`:''),xpId);render()}
 
 /* ====== Acciones ====== */
 // Sin materias no se puede crear nada: se pide añadir una
@@ -2147,13 +2403,15 @@ const A={
   calmv:d=>{const n=+d.d;if(cal.mode==='week')cal.ref=addDays(cal.ref,7*n);else{const r=parse(cal.ref);cal.ref=iso(new Date(r.getFullYear(),r.getMonth()+n,1))}FX.cal=n>0?'l':'r';render()},
   calsel:d=>{if(cal.sel===d.d)return;cal.sel=d.d;FX.day=1;render()},
   start:d=>{const b=planFor(today()).blocks.find(x=>x.key===d.k);if(b)startTimer(b)},
-  tick:d=>{const arr=S.planDone[d.d]=S.planDone[d.d]||[],i=arr.indexOf(d.k);
+  tick:d=>{if(d.d!==today())return;
+    const arr=S.planDone[d.d]=S.planDone[d.d]||[],i=arr.indexOf(d.k);
     if(i>=0){arr.splice(i,1);S.planAt[d.k]=Date.now();delete S.perfect[d.d];const v=undoBlock(d.k);save();render();if(v)toast(`−${v} XP · bloque desmarcado`);return}
+    const b=planFor(d.d).blocks.find(x=>x.key===d.k&&!x.active);if(!b){render();return}
     FX.tick=d.k;
-    const b=planFor(d.d).blocks.find(x=>x.key===d.k);markDone(d.d,d.k);
-    // Solo se suma lo que falta del bloque: lo ya cronometrado de él (una sesión corta) no se cuenta dos veces
-    if(b&&d.d<=today()){const m=Math.max(0,b.min-sum(S.log.filter(l=>l.key===b.key).map(l=>l.min)));
-      S.log.push({id:uid(),date:today(),subj:b.subj,min:m,eventId:b.eventId,key:b.key});addXP(m+15,'bloque completado')}else save();render()},
+    markDone(d.d,b.key);
+    const xpId=uid();
+    S.log.push({id:uid(),date:d.d,subj:b.subj,min:b.min,eventId:b.eventId,key:b.key,blockXP:xpId,check:1});
+    checkPerfect(d.d);addXP(b.min+15,'bloque completado',xpId);render()},
   grades:()=>openGradesList(),grade:d=>openGrade(d.id),newgrade:d=>{if(!noSubj())openGrade(null,d.s)},
   snooze:d=>{const e=evById(d.id);e.snooze=addDays(today(),3);e.u=Date.now();save();closeSheet();render();toast('Vale, te lo vuelvo a preguntar en unos días')},
   newev:d=>{if(!noSubj())openEvent(d.k,null,d.d)},editev:d=>openEvent(null,d.id),
@@ -2187,7 +2445,8 @@ const A={
   sesDelGoal:d=>{SES.goals.splice(+d.i,1);render()},
   sesGo:()=>{const v=$('#sesGoal')?.value.trim();if(v&&SES.goals.length<8)SES.goals.push(v);
     // Cuenta para el próximo examen o tarea de esa materia, si lo hay
-    startTimer({subj:SES.subj,eventId:subjEvs(SES.subj)[0]?.id,min:S.sesMin||45,task:'Sesión libre',goals:SES.goals.map(t=>({t,done:false}))});SES.goals=[];render()},
+    const goals=SES.goals.map(t=>({t,done:false}));SES.goals=[];
+    startTimer({subj:SES.subj,eventId:subjEvs(SES.subj)[0]?.id,min:S.sesMin||45,task:'Sesión libre',goals})},
   addTime:()=>{ADD=null;openAdd()},
   // Pantalla de instalar (versión web)
   instGo:async()=>{const p=instPrompt;if(!p)return;try{p.prompt();const r=await p.userChoice;if(r.outcome==='accepted'){instDone=true;instPrompt=null;render()}}catch(e){}},
@@ -2197,9 +2456,10 @@ const A={
   addSave:()=>{const a=ADD,t=today(),date=a.day===0?t:a.day===1?addDays(t,-1):($('#addDate')?.value||a.date);
     if(date>t){toast('Ese día todavía no ha llegado');return}
     const ev=a.ev&&evById(a.ev)?a.ev:null;
-    S.log.push({id:uid(),date,subj:a.subj,min:a.min,eventId:ev,man:1});
     // Si es de hoy, tacha los bloques de ese examen que ya cubre
     const nb=date===t?creditToday(ev,a.min):0;
+    S.log.push({id:uid(),date,subj:a.subj,min:a.min,eventId:ev,man:1});
+    if(nb)checkPerfect(t);
     ADD=null;save();closeSheet();addXP(a.min+nb*15,`${fmtMin(a.min)} de ${sb(a.subj).name}`+(date<t?` (${a.day===1?'ayer':'el '+WDL[parse(date).getDay()]})`:''));render()},
   timeropen:()=>{if(S.timer)openTimer()},
   tgoal:d=>{const g=S.timer?.goals?.[+d.i];if(!g)return;g.done=!g.done;save();const el=$('#tgoals');if(el){el.innerHTML=tGoalsHtml(S.timer);if(g.done)el.querySelectorAll('.check')[+d.i].classList.add('fx')}},
@@ -2310,7 +2570,8 @@ function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clea
 /* ====== Pintar ======
    La vista entra animada solo cuando cambia (otra pestaña o paso del cuestionario); en el resto de
    repintados aparece tal cual. FX lleva los efectos de un solo uso que pide la última acción. */
-let lastView=null,lastTop=null,lastRing=null,lastLvl=null,FX={};
+let lastView=null,lastTop=null,lastRing=null,lastLvl=null,planClock=null,FX={};
+const studyClock=()=>{const d=new Date();return iso(d)+'|'+(d.getHours()*60+d.getMinutes()>=885)};
 function setMain(html,view){const m=$('#main'),enter=view!==lastView;lastView=view;m.innerHTML=html;m.classList.toggle('enter',enter);
   if(enter){const kids=m.firstElementChild&&m.firstElementChild.classList.contains('onb')?m.firstElementChild.children:m.children;
     [...kids].forEach((c,i)=>{c.style.animationDelay=Math.min(i,9)*55+'ms'});
@@ -2337,9 +2598,13 @@ function render(){
   if(!S.setup){obSync();setTop('');
     if(needInstall()){setMain(vInst(),instDone?'instok':'inst');return}
     setMain(syncReady?vOnb():`<div class="loading" aria-label="Cargando"><svg viewBox="0 0 64 64"><rect width="64" height="64" rx="15" fill="var(--logo-bg)"/><path d="M20 45 32 14 44 45 32 37.5Z" fill="var(--logo-fg)"/><path d="M32 14 44 45 32 37.5Z" fill="var(--logo-fg2)"/></svg></div>`,syncReady?'onb'+OB.step:'load');return}
-  snapPlan();
-  setTop(vTop());
-  setMain(tab==='clase'?vClase():tab==='plan'?vPlan():tab==='perfil'?vPerfil():vInicio(),tab);
+  planClock=studyClock();
+  viewPlan=buildStudyPlan();
+  try{
+    snapPlan();
+    setTop(vTop());
+    setMain(tab==='clase'?vClase():tab==='plan'?vPlan():tab==='perfil'?vPerfil():vInicio(),tab);
+  }finally{viewPlan=null}
   applyFX();
   document.querySelectorAll('.tb').forEach(b=>b.classList.toggle('on',b.dataset.t===tab));
   if(tourI>=0)tourShow(false);
@@ -2348,6 +2613,7 @@ render();
 if(S.timer)openTimer();
 setTimeout(maybeAskGrade,1500);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!sheetOpen()){render();maybeAskGrade()}});
+setInterval(()=>{if(S.setup&&!document.hidden&&!sheetOpen()&&planClock!==studyClock()){render();maybeAskGrade()}},30000);
 document.addEventListener('keydown',ev=>{if(ev.key!=='Enter')return;if(ev.target.id==='onbExtra')A.obAdd();else if(ev.target.id==='sesGoal'){ev.preventDefault();A.sesAddGoal()}});
 // La barra de duración de «Estudiar ahora» se actualiza sin repintar la pestaña
 document.addEventListener('input',ev=>{if(ev.target.id==='addMin'&&ADD){const m=ADD.min=+ev.target.value;
