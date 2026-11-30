@@ -27,7 +27,7 @@ function app(state = {}, {html = web, manifest = true, claude} = {}) {
   const makeElement = () => {
     const classes = new Set();
     return {
-      innerHTML: '', children: [], dataset: {}, style: {},
+      innerHTML: '', value: '', children: [], dataset: {}, style: {},
       querySelector: () => null, addEventListener() {},
       classList: {
         toggle: (c, on) => on ? classes.add(c) : classes.delete(c),
@@ -65,7 +65,11 @@ function app(state = {}, {html = web, manifest = true, claude} = {}) {
   return {
     run, storage, main: () => selector('#main').innerHTML, advance: hour => { now += hour * 3600000; },
     at: (offset = 0) => run(`planFor(${JSON.stringify(date(offset))})`),
-    progress: id => run(`buildStudyPlan().progress.get(${JSON.stringify(id)})`),
+    progress: id => run(`(() => {
+      const plan = buildStudyPlan(), id = ${JSON.stringify(id)};
+      plan.firstStudy(id);
+      return plan.progress.get(id);
+    })()`),
     load: data => { context.fixture = raw(data); run('S=hydrate(fixture);render()'); },
   };
 }
@@ -278,15 +282,113 @@ test('los bloques caben entre descansos y se reserva la pausa de una sesión lib
   assert.equal(a.progress('e').missing, 45);
 });
 
+test('las casillas sincronizadas no duplican horas semanales ni XP y un desmarcado gana a una copia antigua', () => {
+  const key = today + '|e|0';
+  const a = app({events: [event('e', 100, 1)], avail: Array(7).fill(100),
+    planDone: {[today]: [key]}, planAt: {[key]: 100}, log: [
+      log('left', 30, 0, {key, eventId: 'e', check: 1, blockXP: 'xp-left', u: 100}),
+      log('right', 30, 0, {key, eventId: 'e', check: 1, blockXP: 'xp-right', u: 90}),
+    ], xpLog: [{id: 'xp-left', v: 45, d: today}, {id: 'xp-right', v: 45, d: today}]});
+  assert.equal(a.at().logged, 30);
+  assert.equal(a.run('totMin()'), 30);
+  assert.equal(a.run('minsBy(today(),today()).mat'), 30);
+  assert.equal(a.run('xpTot()'), 45);
+  a.run(`const stale=JSON.parse(JSON.stringify(S));A.tick({d:'${today}',k:'${key}'});
+    S=hydrate(mergeStates(S,stale));render()`);
+  assert.equal(a.at().logged, 0);
+  assert.equal(a.run('xpTot()'), 0);
+  a.run(`S=hydrate(mergeStates(S,{...stale,log:[{...stale.log[0],id:"late-copy"}],
+    xpLog:[],planAt:{'${key}':90}}));render()`);
+  assert.equal(a.progress('e').all, 0);
+  assert.equal(a.run('xpTot()'), 0);
+});
+
+test('finalizar la misma sesión sincronizada en dos dispositivos suma una sola vez minutos y XP', () => {
+  const props = {events: [event('e', 60, 1)], avail: Array(7).fill(60),
+    timer: {id: 'same-timer', day: today, subj: 'mat', eventId: 'e', min: 30, key: today + '|e|0'}};
+  const a = app(props), b = app(props);
+  a.run('finishTimer(20)');
+  b.advance(1);
+  b.run('finishTimer(25)');
+  a.run(`S=hydrate(mergeStates(S,${b.storage.get('rumbo.v2')}));render()`);
+  assert.equal(a.run('S.log.length'), 1);
+  assert.equal(a.progress('e').all, 25);
+  assert.equal(a.run('xpTot()'), 40);
+  assert.equal(a.run('S.timer'), null);
+});
+
+test('si otro dispositivo marcó la casilla durante un temporizador, se conserva el tiempo real', () => {
+  const key = today + '|e|0';
+  const a = app({events: [event('e', 45, 1)], avail: Array(7).fill(60),
+    planDone: {[today]: [key]}, planAt: {[key]: 100},
+    log: [log('left', 45, 0, {key, eventId: 'e', check: 1, blockXP: 'manual-xp'})],
+    xpLog: [{id: 'manual-xp', v: 60, d: today}],
+    timer: {id: 'in-progress', day: today, subj: 'mat', eventId: 'e', min: 45, key}});
+  a.run('finishTimer(35)');
+  assert.equal(a.progress('e').all, 35);
+  assert.equal(a.at().pending, 10);
+  assert.equal(a.run('xpTot()'), 50);
+});
+
+test('desmarcar una casilla antigua ambigua conserva el estudio y los XP ya guardados', () => {
+  const key = today + '|e|0';
+  const a = app({events: [event('e', 60, 1)], avail: Array(7).fill(60), planDone: {[today]: [key]},
+    log: [log('legacy', 20, 0, {key, eventId: 'e'})],
+    xpLog: [{id: 'a', v: 35, d: today}, {id: 'b', v: 35, d: today}]});
+  a.run(`A.tick({d:'${today}',k:'${key}'})`);
+  assert.equal(a.progress('e').all, 20);
+  assert.equal(a.run('xpTot()'), 70);
+  assert.equal(a.at().blocks.some(b => b.key === key), false);
+});
+
+test('el repaso breve prioriza dificultad cuando el riesgo académico es el mismo', () => {
+  const a = app({events: [event('a-light', 30, 0, {level: 'ligero'}),
+    event('z-hard', 30, 0, {level: 'global'})], exc: {[today]: 15}});
+  assert.equal(a.at().blocks.length, 1);
+  assert.equal(a.at().blocks[0].eventId, 'z-hard');
+});
+
+test('un plazo lejano conserva la capacidad exacta y puede usar una excepción anterior a su ventana', () => {
+  const deadline = '9999-12-31', early = '2099-02-03';
+  const a = app({events: [event('e', 75, 1, {date: deadline})], exc: {[early]: 90, '9999-12-30': 15}});
+  assert.equal(a.run('buildStudyPlan().available'), 105);
+  assert.equal(a.progress('e').first, early);
+  const result = a.run(`(() => {
+    const plan=buildStudyPlan();
+    const late=planFor('9999-12-30',plan), early=planFor('2099-02-03',plan);
+    return [late.pending, early.pending];
+  })()`);
+  assert.deepEqual(raw(result), [15, 60]);
+  a.run('S.avail=[0,40,0,0,0,0,0]');
+  assert.ok(a.run('buildStudyPlan().available') > 10000000);
+  assert.match(a.progress('e').first, /^9999-12-/);
+});
+
+test('la capacidad semanal y las excepciones conservan su día al cruzar el cambio de hora', () => {
+  const a = app({avail: [0, 60, 15, 30, 45, 90, 75],
+    exc: {'2027-03-27': 0, '2027-03-28': 40}});
+  const result = a.run(`(() => {
+    const day='2027-03-25',capacity=studyCapacity(day,20);
+    const days=Array.from({length:14},(_,i)=>addDays(day,i));
+    return [days.map((_,i)=>capacity(i)-capacity(i-1)),days.map((date,i)=>i?availOn(date):20)];
+  })()`);
+  assert.deepEqual(raw(result[0]), raw(result[1]));
+});
+
 test('240 calendarios variados respetan cada corte y alcanzan la capacidad factible', () => {
   let seed = 8128;
-  const rand = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  const rand = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor(seed / 2 ** 32 * n); };
   const a = app();
   for (let round = 0; round < 240; round++) {
-    const capacity = Array.from({length: 7}, () => rand(75));
+    const length = 7 + rand(8), available = Array.from({length: 7}, () => rand(75));
+    const exc = {}, capacity = Array.from({length}, (_, i) => {
+      const day = date(i);
+      if (rand(3) === 0) exc[day] = rand(75);
+      return exc[day] ?? available[new Date(day + 'T12:00:00Z').getUTCDay()];
+    });
     const jobs = Array.from({length: 1 + rand(8)}, (_, i) => ({id: 'e' + i, min: 1 + rand(160),
-      cut: rand(7), kind: rand(3) === 0 ? 'tarea' : 'examen'}));
-    a.load({setup: true, subjects, avail: Array(7).fill(0), exc: Object.fromEntries(capacity.map((m, i) => [date(i), m])),
+      cut: rand(length), kind: rand(3) === 0 ? 'tarea' : 'examen'}));
+    a.load({setup: true, subjects, avail: available, exc,
       events: jobs.map(j => event(j.id, j.min, j.cut + (j.kind === 'examen' ? 1 : 0), {kind: j.kind}))});
     const allocated = new Map();
     let demand = 0, free = 0, minLoss = 0;
@@ -337,4 +439,23 @@ test('la versión Artifact conserva los datos antiguos y usa las capacidades y l
   assert.equal(a.progress('cloud').assigned, 45);
   assert.ok(writes.length > 0);
   assert.equal(JSON.parse(writes.at(-1).json).notes.mat, remote.notes.mat);
+});
+
+test('un documento antiguo sin sello de tiempo recupera los datos y un reset remoto no resucita un timer', async () => {
+  let deliver;
+  const a = app({setup: false}, {html: artifact, manifest: false, claude: {use: async name => ({
+    db: {doc: () => ({onSnapshot: listener => { deliver = listener; }, set: async () => {}})},
+    user: {id: async () => 'legacy'}, assets: {},
+  })[name]}});
+  await new Promise(setImmediate);
+  const sync = state => deliver({metadata: {hasPendingWrites: false}, exists: true,
+    data: () => ({updatedAt: state.updatedAt, json: JSON.stringify(state)})});
+  sync({name: 'Datos antiguos', xp: 42, subjects, events: [event('e', 75, 2)]});
+  assert.equal(a.run('S.setup'), true);
+  assert.equal(a.run('S.name'), 'Datos antiguos');
+  assert.equal(a.run('xpTot()'), 42);
+  a.run(`S.timer={id:'old',day:today(),min:30,subj:'mat'}`);
+  sync({setup: false, resetAt: 42, updatedAt: 43});
+  assert.equal(a.run('S.timer'), null);
+  assert.equal(a.run('S.events.length'), 0);
 });

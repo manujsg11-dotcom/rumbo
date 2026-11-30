@@ -12,9 +12,15 @@ Rumbo calcula un único plan para todos los exámenes y entregas. En **Plan** se
 
 El déficit es el mayor exceso de demanda acumulada sobre la capacidad disponible hasta cualquiera de los plazos. Así se detecta una falta de tiempo temprano aunque, sumando todos los días, sobren horas. El límite manda también si quedan pocos minutos o se marca un día de descanso.
 
+La capacidad acumulada se calcula con semanas completas y excepciones fechadas. Los bloques se generan cuando una vista los necesita. Al consultar un plazo lejano, el plan puede saltar periodos sin disponibilidad o en los que todavía no necesita asignar bloques.
+
 ## Pruebas
 
-Desde el repositorio web, ejecuta `node --test tests/planificador.test.cjs`. Las pruebas cargan el JavaScript que usa GitHub Pages y comprueban la versión exportada para Claude con una simulación de su almacenamiento. Incluyen calendarios con plazos simultáneos, tiempo insuficiente, días de descanso, sesiones manuales y cronometradas, historial antiguo y 240 calendarios generados para verificar el límite diario y el déficit.
+Desde el repositorio web, ejecuta `node --test tests/planificador.test.cjs`. La batería comprueba plazos simultáneos, tiempo insuficiente, días de descanso, sesiones manuales y cronometradas, sincronización de historial y 240 calendarios generados para verificar el límite diario y el déficit mínimo.
+
+Para probar la interfaz, ejecuta `npm install` y `npx playwright-core install chromium`, después `npm run test:ui`. Si ya tienes Edge, puedes usarlo con `$env:RUMBO_BROWSER_CHANNEL='msedge'` en PowerShell y omitir la descarga de Chromium. Las pruebas levantan un servidor local y cubren escritorio, pantalla móvil, funcionamiento sin conexión en la subruta de Pages y el fragmento de Claude con un servicio de almacenamiento simulado. Para ejecutar ambas baterías, usa `npm test`.
+
+Para abrir Rumbo en local, ejecuta `node scripts/preview.cjs` y visita [Rumbo local](http://127.0.0.1:8765/rumbo/).
 
 ## Actualizar el Artifact existente
 
