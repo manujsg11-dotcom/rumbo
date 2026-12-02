@@ -269,6 +269,20 @@ test('Pages en subruta: manifest e iconos válidos, service worker y recarga off
   assert.equal(await page.evaluate(async () => fetch('inexistente').then(() => true, () => false)), false);
 }, {worker: true, state: {...fixture, events: [event('off', 'Control sin red', 0.5)]}}));
 
+test('sin cuenta, una copia incompatible no modifica el plan ni descarga el SDK de Firebase', t => screens(t, async page => {
+  const before = await stored(page);
+  await tab(page, 'Perfil');
+  await page.getByRole('button', {name: 'Ajustes', exact: true}).click();
+  const sheet = page.locator('#sh');
+  await action(sheet, 'xfer').click();
+  const invalid = 'RUMBO0:' + Buffer.from(JSON.stringify({name: 'Copia incompatible', events: {}})).toString('base64');
+  await sheet.locator('#xin').fill(invalid);
+  await action(sheet, 'xload').click();
+  await page.getByText('Ese código no es válido.', {exact: false}).waitFor();
+  assert.deepEqual(await stored(page), before);
+  assert.equal(await page.evaluate(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('gstatic.com/firebasejs/'))), false);
+}, {state: {...fixture, events: [event('saved', 'Examen que sigue guardado', 0.5)]}}));
+
 test('Artifact: el fragmento usa db, user y assets, conserva datos previos y guarda una edición', t => screens(t, async page => {
   await tab(page, 'Plan');
   await page.getByText('Examen · Examen importado desde Claude', {exact: true}).click();

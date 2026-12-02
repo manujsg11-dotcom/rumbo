@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="script-src-elem 'self' https://www.gstatic.com 'unsafe-inline'; script-src-attr 'none'; object-src 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="description" content="Plan de estudio para Bachillerato: exámenes, notas, horario y calculadora de la PAU.">
@@ -975,10 +976,13 @@ const REGIONS=['Andalucía','Aragón','Asturias','Baleares','Canarias','Cantabri
 /* ====== Utilidades ====== */
 const $=s=>document.querySelector(s);
 const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const own=(object,key)=>Object.prototype.hasOwnProperty.call(object,key);
+const safeColor=c=>typeof c==='string'&&/^#[a-f\d]{3,8}$/i.test(c)?c:'#666';
+function fileLink(value){try{const url=new URL(value);if(url.protocol==='https:'&&!url.username&&!url.password)return url.href}catch(e){}return ''}
 const uid=()=>Math.random().toString(36).slice(2,10);
 const num=v=>{if(v===''||v==null)return null;const n=parseFloat(String(v).replace(',','.'));return isNaN(n)?null:n};
 const formNumber=n=>n==null?'':String(n).replace('.',',');
-const fmt=(n,d=2)=>n==null?'—':n.toLocaleString('es-ES',{minimumFractionDigits:d,maximumFractionDigits:d});
+const fmt=(n,d=2)=>n==null||!Number.isFinite(Number(n))?'—':Number(n).toLocaleString('es-ES',{minimumFractionDigits:d,maximumFractionDigits:d});
 // Medias exactas a 2 decimales sin ceros de sobra: 8,45 · 8,4 · 9
 const fmtAvg=n=>n==null?'—':fmt(n,2).replace(/0$/,'').replace(/,0?$/,'');
 const iso=d=>String(d.getFullYear()).padStart(4,'0')+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
@@ -1021,9 +1025,101 @@ function defaults(){return{
 // Datos guardados antes de existir el cuestionario: ya están configurados.
 // Quien ya usaba la app antes de las ayudas no las ve (puede abrir la guía desde Ajustes).
 function hydrate(o){const d=defaults(),s=Object.assign(d,o);s.pau=Object.assign(defaults().pau,o.pau||{});if(o.setup==null)s.setup=true;
-  if(o.intro==null&&o.setup!==false)s.intro={tour:1,steps:1};return s}
-function load(){try{const r=localStorage.getItem(KEY);if(r)return hydrate(JSON.parse(r))}catch(e){}return defaults()}
-let S=load();
+  if(o.intro==null)s.intro=o.setup===false?d.intro||{tour:0,steps:0}:{tour:1,steps:1};
+  s.trimStart={t2:null,t3:null,...o.trimStart};s.pau.esp||={};s.pau.w||={};return s}
+function parseState(json){
+  if(typeof json!=='string'||json.length>5*1024*1024)throw new Error('Tamaño de copia no válido');
+  const o=JSON.parse(json,(key,value)=>{
+    if(['__proto__','prototype','constructor'].includes(key))throw new Error('Campo no válido');
+    return value;
+  });
+  const obj=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+  const day=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value);
+  const rec=value=>obj(value)&&typeof value.id==='string';
+  const list=(value,check)=>Array.isArray(value)&&value.every(check);
+  if(!obj(o)||!['setup','subjects','events','notes','log','updatedAt'].some(key=>own(o,key)))throw new Error('Copia no válida');
+  const validate=(key,check)=>{if(own(o,key)&&!check(o[key]))throw new Error('Campo no válido: '+key)};
+  for(const key of ['notes','exc','planAt','perfect','del'])validate(key,obj);
+  for(const key of ['intro','pau','trimStart'])validate(key,value=>value===null||obj(value));
+  for(const key of ['resetAt','updatedAt','xp'])validate(key,value=>Number.isFinite(value)&&value>=0);
+  validate('setup',value=>value==null||typeof value==='boolean');
+  validate('name',value=>typeof value==='string');
+  validate('subjects',value=>list(value,s=>rec(s)&&typeof s.name==='string'));
+  validate('events',value=>list(value,e=>rec(e)&&day(e.date)&&typeof e.title==='string'&&
+    (e.effort==null||Number.isInteger(e.effort)&&e.effort>=0&&e.effort<=5)));
+  validate('log',value=>list(value,e=>obj(e)&&day(e.date)&&Number.isFinite(e.min)));
+  validate('memos',value=>list(value,m=>rec(m)&&day(m.date)));
+  validate('files',value=>list(value,f=>rec(f)&&day(f.date)));
+  validate('xpLog',value=>list(value,x=>rec(x)&&Number.isFinite(x.v)));
+  validate('topics',value=>obj(value)&&Object.values(value).every(topics=>list(topics,rec)));
+  validate('sched',value=>obj(value)&&Object.values(value).every(slots=>list(slots,slot=>typeof slot==='string')));
+  validate('avail',value=>list(value,Number.isFinite));
+  validate('schedX',value=>list(value,name=>typeof name==='string'));
+  validate('planDone',value=>obj(value)&&Object.values(value).every(keys=>list(keys,k=>typeof k==='string')));
+  validate('timer',value=>value===null||obj(value)&&Number.isFinite(value.start));
+  validate('planSnap',value=>value===null||obj(value)&&day(value.day)&&list(value.blocks,b=>obj(b)&&typeof b.key==='string'));
+  return o;
+}
+function readLocal(key){try{return JSON.parse(localStorage.getItem(key))}catch(e){return null}}
+function writeLocal(key,value){try{localStorage.setItem(key,JSON.stringify(value));return true}catch(e){return false}}
+const ACCOUNT_KEY=KEY+'.account';
+const accountKey=account=>KEY+'.account.'+account.project+'.'+account.uid;
+const planCacheKey=account=>accountKey(account)+'.plan';
+const writer=globalThis.crypto?.randomUUID?.()||uid()+uid();
+const draftPrefix=account=>accountKey(account)+'.draft.';
+const draftKey=account=>draftPrefix(account)+writer;
+if(navigator.locks&&document.querySelector('link[rel="manifest"]')){
+  navigator.locks.request(KEY+'.writer.'+writer,()=>new Promise(()=>{})).catch(()=>{});
+}
+function readProfile(account){
+  const saved=readLocal(accountKey(account));
+  return readLocal(draftKey(account))||(saved?{...saved,base:saved.pending?saved.base:saved.state}:{state:null,base:null,revision:0,pending:false});
+}
+function appState(state){return state?hydrate(JSON.parse(JSON.stringify(state))):defaults()}
+function restoreAccountPlan(){
+  if(!localAccount||!S.setup)return;
+  const cached=readLocal(planCacheKey(localAccount));
+  if(cached?.resetAt!==S.resetAt)return;
+  if(cached.planSnap?.day>(S.planSnap?.day||''))S.planSnap=cached.planSnap;
+  if(cached.missed?.day>(S.missed?.day||''))S.missed=cached.missed;
+}
+let localAccount=navigator.locks&&document.querySelector('link[rel="manifest"]')?readLocal(ACCOUNT_KEY):null;
+let profile=localAccount?readProfile(localAccount):null;
+let S=appState(localAccount?profile.state:readLocal(KEY));
+restoreAccountPlan();
+let webSync=null,heldBase=null;
+function storeProfile(next){
+  profile=next;
+  if(next.pending)return writeLocal(draftKey(localAccount),next);
+  const key=accountKey(localAccount),saved=readLocal(key);
+  if((saved?.revision||0)<=next.revision&&!writeLocal(key,{...next,base:null}))return false;
+  try{localStorage.removeItem(draftKey(localAccount))}catch(e){return false}
+  return true;
+}
+function switchAccount(account){
+  heldBase=null;localAccount=account;profile=account?readProfile(account):null;
+  if(account)writeLocal(ACCOUNT_KEY,{project:account.project,uid:account.uid});else try{localStorage.removeItem(ACCOUNT_KEY)}catch(e){}
+  S=appState(account?profile.state:readLocal(KEY));
+  restoreAccountPlan();
+  OB=emptyOnboarding();F=ADD=null;SES.subj=null;SES.goals=[];onYes=onNo=null;
+  tourI=-1;$('#tour')?.remove();document.body.classList.remove('touring');
+  offerHide();clearTimeout(offerT);offerT=0;
+  $('#main').replaceChildren();lastView=null;
+  tab='inicio';render();
+}
+function applyAccountProfile(next){
+  const changed=JSON.stringify(S)!==JSON.stringify(next.state),hadTimer=S.timer;
+  const stored=storeProfile(next);
+  if(changed&&sheetOpen()&&!$('#webSyncStatus')&&!$('#tt')){
+    heldBase??=appState(S);
+    return stored;
+  }
+  if(changed){S=appState(next.state);restoreAccountPlan()}
+  heldBase=null;
+  if(hadTimer&&!S.timer&&$('#tt'))closeSheet();
+  if(changed)render();
+  return stored;
+}
 let tab='inicio';try{tab=localStorage.getItem(KEY+'.tab')||'inicio'}catch(e){}
 let cal={mode:'week',ref:today(),sel:today()};
 
@@ -1032,7 +1128,19 @@ let cal={mode:'week',ref:today(),sel:today()};
 // Tampoco cuenta como cambio nuevo lo guardado antes de eso (dirty): si no, un dispositivo viejo parecería el más reciente
 // y sus ajustes antiguos ganarían a los de la nube. cloudTry = esta página intenta sincronizar.
 let dbRef=null,assetsNS=null,syncState='local',pushT=null,writing=Promise.resolve(),synced=false,dirty=false,cloudTry=!!(window.claude&&typeof window.claude.use==='function');
-function save(){if(synced||!cloudTry)S.updatedAt=Date.now();else dirty=true;try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
+function save(){
+  if(localAccount){
+    if(heldBase&&profile.state&&webSync){
+      S=appState(webSync.merge(S,profile.state,heldBase));
+      heldBase=null;
+    }
+    S.updatedAt=Math.max(Date.now(),(S.updatedAt||0)+1);
+    const stored=storeProfile({...profile,state:JSON.parse(JSON.stringify(S)),pending:true,mutation:uid()+uid(),
+      sending:webSync?.submitted()?.id?webSync.submitted():profile.sending});
+    webSync?.changed(stored);
+    return;
+  }
+  if(synced||!cloudTry)S.updatedAt=Date.now();else dirty=true;writeLocal(KEY,S);
   if(dbRef){clearTimeout(pushT);pushT=setTimeout(push,700)}}
 function push(){if(!dbRef||!synced)return;const body={json:JSON.stringify(S),updatedAt:S.updatedAt||Date.now()};
   writing=writing.then(()=>dbRef.set(body)).then(()=>{syncState='ok'}).catch(e=>{syncState='err';
@@ -1104,8 +1212,8 @@ const SUBJ=()=>S.subjects;
 const sb=id=>S.subjects.find(s=>s.id===id)||{id,name:'Materia',color:'#666'};
 // Color con el que se pinta una materia: cada estilo puede tener su paleta (los datos no cambian)
 // Las materias que no están en la paleta del estilo toman uno de sus colores según su posición
-const col=s=>{const m=(TH[S.theme]||{}).subj;if(!m)return s.color;if(m[s.id])return m[s.id];
-  const a=Object.values(m),i=S.subjects.indexOf(s);return i>=0?a[i%a.length]:s.color};
+const col=s=>{const m=(TH[S.theme]||{}).subj;if(!m)return safeColor(s.color);if(own(m,s.id))return m[s.id];
+  const a=Object.values(m),i=S.subjects.indexOf(s);return i>=0?a[i%a.length]:safeColor(s.color)};
 
 /* ====== Estilos (Ajustes → Estilo) ====== */
 // Cada estilo es un <style data-tema> apagado (media="not all") que se enciende al elegirlo
@@ -1126,7 +1234,7 @@ const TH={
     subj:{fis:'#ffc48a',hes:'#7fe7dc',fil:'#c3a6ff',len:'#9df29b',mat:'#ff9f8a',tec:'#e4f58a',ing:'#ff9ee8'}}};
 let themeOn=null;
 function applyTheme(){
-  const id=TH[S.theme]?S.theme:'original';if(id===themeOn)return;
+  const id=own(TH,S.theme)?S.theme:'original';if(id===themeOn)return;
   // Al cambiar de estilo (no al abrir la app) los colores se funden en vez de saltar
   if(themeOn){const r=document.documentElement;r.classList.add('theming');clearTimeout(applyTheme.t);applyTheme.t=setTimeout(()=>r.classList.remove('theming'),500)}
   themeOn=id;
@@ -1145,9 +1253,9 @@ function xpTot(){
 }
 function lvl(){let x=xpTot(),n=1;while(x>=need(n)){x-=need(n);n++}return{n,x,need:need(n)}}
 const rank=n=>n<4?'Novato':n<7?'Aprendiz':n<10?'Constante':n<14?'Experto':n<19?'Maestro':'Leyenda';
-function addXP(v,why,id=uid(),u){const b=lvl().n;S.xpLog.push({id,v,d:today(),u});save();const a=lvl().n;toast(`+${v} XP · ${why}`+(a>b?` — subes a nivel ${a}`:''))}
+function addXP(v,why,id=uid(),u,source){const b=lvl().n;S.xpLog.push({id,v,d:today(),u,source});save();const a=lvl().n;toast(`+${v} XP · ${why}`+(a>b?` — subes a nivel ${a}`:''))}
 // Quita una XP ya dada (la de ese id o, en lo marcado antes de guardar el id, la última de ese valor)
-function takeXP(v,id){const xs=[...S.xpLog].reverse(),x=xs.find(y=>y.id===id)||xs.find(y=>y.v===v);if(!x)return 0;
+function takeXP(v,id){const xs=[...S.xpLog].reverse(),x=id?xs.find(y=>y.id===id):xs.find(y=>y.v===v&&!y.source);if(!x)return 0;
   S.xpLog=S.xpLog.filter(y=>y!==x);tomb('xp:'+x.id);return v}
 const graded=()=>S.events.filter(e=>e.kind==='examen'&&e.grade!=null);
 const totMin=()=>sum(studyRecords().map(l=>l.min));
@@ -1540,7 +1648,11 @@ function snapPlan(plan=viewPlan||buildStudyPlan()){
   }
   const nw={day:t,blocks:planFor(t,plan).blocks.map(b=>({key:b.key,ev:b.eventId,subj:b.subj,min:b.min,
     task:b.task,optional:!!b.optional,done:isDone(t,b.key),logged:plan.history.byKey.get(b.key)||0}))};
-  if(JSON.stringify(nw)!==JSON.stringify(sn)){S.planSnap=nw;save()}
+  if(JSON.stringify(nw)!==JSON.stringify(sn)){
+    S.planSnap=nw;
+    if(localAccount)writeLocal(planCacheKey(localAccount),{resetAt:S.resetAt,planSnap:nw,missed:S.missed});
+    else save()
+  }
 }
 function vMissed(){const M=S.missed,t=today();if(!M||M.day!==t||M.seen)return '';
   const when=diff(M.from,t)===1?'Ayer':'El '+WDL[parse(M.from).getDay()],ns=M.subjs.map(id=>sb(id)?.name).filter(Boolean);
@@ -1572,7 +1684,8 @@ function vTop(){
   <div class="ring" data-act="progress" title="Nivel ${L.n} · ${L.x}/${L.need} XP"><svg width="44" height="44"><circle cx="22" cy="22" r="18" stroke="var(--track)" stroke-width="3.5" fill="none"/><circle cx="22" cy="22" r="18" stroke="var(--acc)" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C*(1-p)}"/></svg><span>${L.n}</span></div>`}
 
 /* ====== Cuestionario inicial (la primera vez que alguien abre la app) ====== */
-let OB={step:0,name:'',etapa:'bach',curso:2,media1:'',mod:null,troncal:null,picks:new Set(),extra:[],wd:120,we:90};
+const emptyOnboarding=()=>({step:0,name:'',etapa:'bach',curso:2,media1:'',mod:null,troncal:null,picks:new Set(),extra:[],wd:120,we:90});
+let OB=emptyOnboarding();
 // Al cambiar de curso o modalidad se marcan las comunes y la primera troncal posible (en la ESO, sus comunes)
 function obReset(){if(OB.etapa==='eso'){OB.picks=new Set(ESO[OB.curso].com);OB.troncal=null;OB.mod=null;return}
   const M=MODS[OB.mod];OB.picks=new Set(COMMON[OB.curso]);OB.troncal=null;
@@ -1636,13 +1749,14 @@ function vOnb(){
   const st=OB.step,N=6,eso=OB.etapa==='eso',vs=eso&&st>2?st-1:st,dots=`<div class="obdots">${[...Array(eso?N-1:N)].map((_,i)=>`<i class="${i<=vs?'on':''} ${i===vs?'now':''}"></i>`).join('')}</div>`;
   const nav=(ok,label='Siguiente')=>`<div class="obnav">${st?`<button class="btn ghost" data-act="obGo" data-s="${st-1}">Atrás</button>`:''}
     <button class="btn" data-act="${st===N-1?'obDone':'obGo'}" data-s="${st+1}" ${ok?'':'disabled'}>${label}</button></div>`;
-  const chip=(id,on,act,extra='')=>`<button class="${on?'on':''}" data-act="${act}" data-id="${id}" ${extra}>${on?ic('check','s'):''}${h(catName(id,OB.curso))}</button>`;
+  const chip=(id,on,act,extra='')=>`<button class="${on?'on':''}" data-act="${act}" data-id="${h(id)}" ${extra}>${on?ic('check','s'):''}${h(catName(id,OB.curso))}</button>`;
   let o=`<div class="onb">${dots}`;
   if(st===0)o+=`<svg class="logo" style="width:56px;height:56px;margin:8px 0 18px" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="15" fill="var(--logo-bg)"/><path d="M20 45 32 14 44 45 32 37.5Z" fill="var(--logo-fg)"/><path d="M32 14 44 45 32 37.5Z" fill="var(--logo-fg2)"/></svg>
     <div class="big" style="margin-top:0">Bienvenido a Rumbo</div>
     <div class="mut">Tu plan de estudio para la ESO y Bachillerato. Te hago unas preguntas rápidas para prepararlo a tu medida.</div>
     <label class="f" for="onbName">¿Cómo te llamas?</label><input class="inp" id="onbName" value="${h(OB.name)}" placeholder="Tu nombre" autocomplete="given-name">
     ${nav(true,'Empezar')}
+    ${webSync?.available?`<button class="btn ghost" style="margin-bottom:6px" data-act="webSync">${localAccount?'Sincronización y cuenta':'Iniciar sesión para sincronizar'}</button>`:''}
     <button class="link" style="margin-top:-12px" data-act="xfer">¿Ya usas Rumbo en otro móvil u ordenador? Trae tus datos</button>`;
   else if(st===1)o+=`<div class="big">¿En qué curso estás?</div><div class="mut">Así te propongo las asignaturas de tu curso.</div>
     <label class="f">ESO</label><div class="optg">${[1,2,3,4].map(c=>`<button class="opt ${eso&&OB.curso===c?'on':''}" data-act="obCurso" data-c="e${c}"><b>${c}º de ESO</b></button>`).join('')}</div>
@@ -1719,7 +1833,7 @@ function vInicio(){
   o+=vGuide();
   const pg=pendingGrades();
   if(pg.length)o+=`<div class="card tight"><div class="between"><div class="eyebrow">¿Qué has sacado?</div><span class="pill warm">${pg.length} sin nota</span></div>
-    ${pg.slice(0,3).map(e=>`<div class="item"><span class="cbar" style="background:${col(sb(e.subj))}"></span><div style="flex:1;min-width:0"><div class="ell" style="font-weight:650">${h(sb(e.subj).name)}</div><div class="mut small ell">${h(e.title)} · ${dShort(e.date)}</div></div><button class="btn sm" data-act="grade" data-id="${e.id}">Poner nota</button></div>`).join('')}
+    ${pg.slice(0,3).map(e=>`<div class="item"><span class="cbar" style="background:${col(sb(e.subj))}"></span><div style="flex:1;min-width:0"><div class="ell" style="font-weight:650">${h(sb(e.subj).name)}</div><div class="mut small ell">${h(e.title)} · ${dShort(e.date)}</div></div><button class="btn sm" data-act="grade" data-id="${h(e.id)}">Poner nota</button></div>`).join('')}
     ${pg.length>3?`<button class="link" data-act="grades">Ver los ${pg.length} ${ic('right','s')}</button>`:''}</div>`;
   o+=vStreak();
   o+=`<h2>Calendario</h2>${vCal()}`;
@@ -1837,13 +1951,13 @@ function vCharts(){
   if(chartMode==='estudio')return o+weekBars()+'</div>';
   if(!withG.length)return o+'<div class="empty">Cuando pongas notas verás aquí cómo van.</div></div>';
   const s=chartSubj==='all'?null:sb(chartSubj);
-  o+=`<div class="chips" style="margin-bottom:12px"><button class="${chartSubj==='all'?'on':''}" data-act="chs" data-s="all">Media</button>${withG.map(x=>`<button class="${x.id===chartSubj?'on':''}" data-act="chs" data-s="${x.id}"><span class="dot" style="background:${col(x)}"></span>${h(x.name.split(' ')[0])}</button>`).join('')}</div>`;
+  o+=`<div class="chips" style="margin-bottom:12px"><button class="${chartSubj==='all'?'on':''}" data-act="chs" data-s="all">Media</button>${withG.map(x=>`<button class="${x.id===chartSubj?'on':''}" data-act="chs" data-s="${h(x.id)}"><span class="dot" style="background:${col(x)}"></span>${h(x.name.split(' ')[0])}</button>`).join('')}</div>`;
   return o+lineChart(gradePts(chartSubj),{color:s?col(s):'var(--acc2)',target:s?s.target:null,dec:s?1:2,label:s?'Notas de '+s.name:'Media acumulada'})+'</div>'}
 
 function evRow(e,withPrep){const d=diff(today(),e.date),s=sb(e.subj),cls=d<=2?'hot':d<=6?'warm':'';
   let pr='';if(withPrep&&e.grade==null){const p=prep(e),f=Math.min(1,p.all/p.n);
     pr=`<div class="row" style="margin-top:7px;gap:8px"><div class="bar" style="flex:1;height:5px"><i style="width:${f*100}%;background:${col(s)}"></i></div><span class="mut small">${fmtMin(p.all)} / ${fmtMin(p.n)}</span></div>`}
-  return `<div class="item tap" data-act="editev" data-id="${e.id}"><span class="cbar" style="background:${col(s)}"></span>
+  return `<div class="item tap" data-act="editev" data-id="${h(e.id)}"><span class="cbar" style="background:${col(s)}"></span>
    <div style="flex:1;min-width:0"><div class="ell" style="font-weight:650">${e.kind==='examen'?'Examen':'Tarea'} · ${h(e.title)}</div><div class="mut small ell">${h(s.name)} · ${dShort(e.date)}${e.kind==='examen'&&e.grade==null?' · '+(e.temas||1)+' '+((e.temas||1)===1?'tema':'temas')+' · '+LV[e.level||'normal'].l.toLowerCase():''}</div>${pr}</div>
    <span class="pill ${cls}">${e.grade!=null?fmt(e.grade,1):inDays(d)}</span></div>`}
 
@@ -1881,7 +1995,7 @@ function vSched(){
     if(i===3)o+=`<div class="item" style="padding:7px 0"><span class="mut small" style="width:44px;flex:none">11:15</span><span class="dim small">Recreo</span></div>`;
     const c=cl[i]||'',app=isSubj(c),s=app?sb(c):null,cur=isToday&&mins>=toMin(sl[0])&&mins<toMin(sl[1]);
     const nx=app?up.find(e=>e.subj===c):null,nd=nx?diff(t,nx.date):null;
-    o+=`<div class="item ${app?'tap':''}" ${app?`data-act="subj" data-id="${c}"`:''}><span class="small ${cur?'':'mut'}" style="width:44px;flex:none;${cur?'font-weight:800;color:var(--acc2)':''}">${sl[0]}</span>
+    o+=`<div class="item ${app?'tap':''}" ${app?`data-act="subj" data-id="${h(c)}"`:''}><span class="small ${cur?'':'mut'}" style="width:44px;flex:none;${cur?'font-weight:800;color:var(--acc2)':''}">${sl[0]}</span>
       <span class="cbar" style="background:${app?col(s):'var(--free)'}"></span>
       <div style="flex:1;min-width:0" class="ell ${app?'':'mut'}">${c?h(app?s.name:c):'<span class="dim">Libre</span>'}</div>
       ${cur?'<span class="pill blue">Ahora</span>':nx&&nd<=7?`<span class="pill ${nd<=2?'hot':'warm'}">${nx.kind==='examen'?'Examen':'Tarea'} ${inDays(nd)}</span>`:''}</div>`});
@@ -1889,7 +2003,7 @@ function vSched(){
 const openSchedView=()=>sheet(vSched());
 function openSched(){
   const w=schedEd,cl=S.sched[w]||[];
-  const opts=c=>`<option value="">— Libre</option>`+SUBJ().map(s=>`<option value="${s.id}" ${c===s.id?'selected':''}>${h(s.name)}</option>`).join('')+S.schedX.map(x=>`<option value="${h(x)}" ${c===x?'selected':''}>${h(x)}</option>`).join('');
+  const opts=c=>`<option value="">— Libre</option>`+SUBJ().map(s=>`<option value="${h(s.id)}" ${c===s.id?'selected':''}>${h(s.name)}</option>`).join('')+S.schedX.map(x=>`<option value="${h(x)}" ${c===x?'selected':''}>${h(x)}</option>`).join('');
   sheet(`<div class="between"><h2 style="margin:0">Editar horario</h2><button class="navb" data-act="close" aria-label="Cerrar">${ic('x')}</button></div>
    <div class="seg" style="display:flex;margin:14px 0 6px">${[1,2,3,4,5].map(x=>`<button style="flex:1" class="${x===w?'on':''}" data-act="schedtab" data-w="${x}">${cap(WDL[x]).slice(0,3)}</button>`).join('')}</div>
    ${SLOTS.map((sl,i)=>`${i===3?'<div class="calcrow"><span class="dim">11:15 · Recreo</span></div>':''}<div class="calcrow"><span class="mut">${sl[0]}</span><select class="inp" style="height:40px;width:66%;font-size:15px" data-sc="${w}|${i}" aria-label="Clase de las ${sl[0]}">${opts(cl[i]||'')}</select></div>`).join('')}
@@ -1915,7 +2029,7 @@ function vSes(){
   if(!isSubj(SES.subj))SES.subj=nb?nb.subj:SUBJ()[0].id;
   const m=S.sesMin||45;
   return `<div class="card ses"><div class="eyebrow">Estudiar ahora</div>
-   <div class="chips" style="margin-top:12px">${SUBJ().map(s=>`<button class="${s.id===SES.subj?'on':''}" data-act="sesSubj" data-s="${s.id}"><span class="dot" style="background:${col(s)}"></span>${h(s.name)}</button>`).join('')}</div>
+   <div class="chips" style="margin-top:12px">${SUBJ().map(s=>`<button class="${s.id===SES.subj?'on':''}" data-act="sesSubj" data-s="${h(s.id)}"><span class="dot" style="background:${col(s)}"></span>${h(s.name)}</button>`).join('')}</div>
    <div class="sesdur"><label for="sesMin" class="mut small">Cuánto tiempo</label><div><b class="num" id="sesMinV">${m}</b> <span class="mut">min</span></div></div>
    <input type="range" id="sesMin" class="range" min="5" max="180" step="5" value="${m}" aria-label="Minutos de la sesión" style="--p:${(m-5)/175*100}%">
    <div class="mut small" id="sesEnd" style="margin-top:6px">${sesEndTxt(m)}</div>
@@ -1942,14 +2056,14 @@ function openAdd(){
   sheet(`<div class="between"><h2 style="margin:0">Añadir tiempo estudiado</h2><button class="navb" data-act="close" aria-label="Cerrar">${ic('x')}</button></div>
    <div class="mut small" style="margin-top:6px">Para cuando estudias sin poner el cronómetro. Cuenta igual que una sesión.</div>
    <label class="f">Materia</label>
-   <div class="chips">${SUBJ().map(s=>`<button class="${s.id===a.subj?'on':''}" data-act="addSubj" data-s="${s.id}"><span class="dot" style="background:${col(s)}"></span>${h(s.name)}</button>`).join('')}</div>
+   <div class="chips">${SUBJ().map(s=>`<button class="${s.id===a.subj?'on':''}" data-act="addSubj" data-s="${h(s.id)}"><span class="dot" style="background:${col(s)}"></span>${h(s.name)}</button>`).join('')}</div>
    <div class="sesdur"><label for="addMin" class="mut small">Cuánto tiempo</label><div><b class="num" id="addMinV">${m}</b> <span class="mut">min</span></div></div>
    <input type="range" id="addMin" class="range" min="5" max="240" step="5" value="${m}" aria-label="Minutos estudiados" style="--p:${(m-5)/235*100}%">
    <label class="f">Cuándo</label>
    <div class="seg" style="display:flex">${['Hoy','Ayer','Otro día'].map((x,i)=>`<button style="flex:1" class="${a.day===i?'on':''}" data-act="addDay" data-i="${i}">${x}</button>`).join('')}</div>
    ${a.day===2?`<input type="date" class="inp" id="addDate" max="${addDays(t,-1)}" value="${a.date}" aria-label="Día que estudiaste" style="margin-top:10px">`:''}
    ${evs.length?`<label class="f">¿Para qué era?</label>
-   <div class="chips">${evs.map(e=>`<button class="${a.ev===e.id?'on':''}" data-act="addEv" data-id="${e.id}">${h(e.title)} <span class="dim">· ${inDays(diff(t,e.date))}</span></button>`).join('')}<button class="${a.ev?'':'on'}" data-act="addEv" data-id="">Nada en concreto</button></div>
+   <div class="chips">${evs.map(e=>`<button class="${a.ev===e.id?'on':''}" data-act="addEv" data-id="${h(e.id)}">${h(e.title)} <span class="dim">· ${inDays(diff(t,e.date))}</span></button>`).join('')}<button class="${a.ev?'':'on'}" data-act="addEv" data-id="">Nada en concreto</button></div>
    <div class="mut small" style="margin-top:8px">${a.ev?'El plan lo descuenta de lo que te queda para ese examen.':'Contará para tus horas y tu racha.'}</div>`
    :`<div class="mut small" style="margin-top:14px">No tienes exámenes ni tareas de esta materia: contará para tus horas y tu racha.</div>`}
    <button class="btn" style="margin-top:18px" data-act="addSave">${ic('plus')} Añadir <span id="addBtnV">${fmtMin(m)}</span></button>`)}
@@ -1961,7 +2075,7 @@ function vClase(){
   for(const s of SUBJ()){const a=subjAvg(s.id),n=subjGrades(s.id).length,nx=upcoming().find(e=>e.subj===s.id),tp=S.topics[s.id]||[],td=tp.filter(x=>x.done).length;
     let prep_='';if(nx){const p=prep(nx),f=Math.min(1,p.all/p.n);
       prep_=`<div style="margin-top:12px"><div class="between small"><span>${nx.kind==='examen'?'Preparación del examen':'Tarea'} · ${h(nx.title)}</span><span class="mut">${Math.round(f*100)} %</span></div><div class="bar" style="margin-top:5px"><i style="width:${f*100}%;background:${col(s)}"></i></div><div class="mut small" style="margin-top:5px">${fmtMin(p.all)} de ~${fmtMin(p.n)}${p.left?` · ${fmtMin(p.assigned)} en el plan`:''}${p.missing?` · <span class="warnc">faltan ${fmtMin(p.missing)}</span>`:''}</div></div>`}
-    o+=`<div class="card tight tap" data-act="subj" data-id="${s.id}"><div class="row"><span class="letter" style="background:${col(s)}">${h(s.name[0])}</span>
+    o+=`<div class="card tight tap" data-act="subj" data-id="${h(s.id)}"><div class="row"><span class="letter" style="background:${col(s)}">${h(s.name[0])}</span>
      <div style="flex:1;min-width:0"><div class="ell" style="font-weight:700;font-size:16.5px">${h(s.name)}</div><div class="mut small">${a!=null?`Media ${fmtAvg(a)} · ${n} ${n===1?'nota':'notas'}`:'Sin notas aún'} · ${fmtMin(m[s.id]||0)} esta semana</div></div>
      ${nx?`<span class="pill ${diff(t,nx.date)<=3?'hot':'blue'}">${inDays(diff(t,nx.date))}</span>`:''}</div>
      ${prep_}
@@ -1977,17 +2091,17 @@ function openSubj(id){
    ${g.length?`<div class="trims">${[1,2,3].map(n=>`<div class="${ta[n]!=null?'':'off'}"><span class="mut small">${n}º trimestre</span><b>${fmtAvg(ta[n]??null)}</b></div>`).join('')}</div>`:''}
    <div class="calcrow" style="margin-top:8px"><span>Objetivo de nota</span><input class="inp n" id="tgt" inputmode="decimal" value="${s.target!=null?fmt(s.target,1):''}" placeholder="p. ej. 9"></div>
    ${g.length?`<h3>Evolución</h3>${lineChart(gradePts(id),{color:col(s),target:s.target,label:'Notas de '+s.name})}`:''}
-   <h3>Notas</h3>${g.length?g.map(e=>{const W=weightOf(e);return `<div class="item tap" data-act="editev" data-id="${e.id}"><div style="flex:1;min-width:0"><div style="font-weight:650" class="ell">${h(e.title)}</div><div class="mut small">${dShort(e.date)} · ${trimOf(e.date)}º trim. · vale ${fmt(W.w,0)} %${W.auto?'':' (puesto por ti)'} · esfuerzo ${'●'.repeat(e.effort||3)}${'○'.repeat(5-(e.effort||3))}</div></div><b style="font-size:18px">${fmt(e.grade,1)}</b></div>`}).join(''):'<div class="mut small">Todavía no hay notas.</div>'}
-   <button class="btn ghost sm" style="margin-top:10px" data-act="newgrade" data-s="${id}">${ic('star','s')} Añadir nota</button>
+   <h3>Notas</h3>${g.length?g.map(e=>{const W=weightOf(e);return `<div class="item tap" data-act="editev" data-id="${h(e.id)}"><div style="flex:1;min-width:0"><div style="font-weight:650" class="ell">${h(e.title)}</div><div class="mut small">${dShort(e.date)} · ${trimOf(e.date)}º trim. · vale ${fmt(W.w,0)} %${W.auto?'':' (puesto por ti)'} · esfuerzo ${'●'.repeat(e.effort||3)}${'○'.repeat(5-(e.effort||3))}</div></div><b style="font-size:18px">${fmt(e.grade,1)}</b></div>`}).join(''):'<div class="mut small">Todavía no hay notas.</div>'}
+   <button class="btn ghost sm" style="margin-top:10px" data-act="newgrade" data-s="${h(id)}">${ic('star','s')} Añadir nota</button>
    ${g.length?`<div class="mut small" style="margin-top:8px">La media es la de los trimestres que tienen nota. Dentro de cada trimestre, los exámenes valen lo mismo salvo que pongas cuánto vale alguno (al editarlo).</div>`:''}
    ${up.length?`<h3>Próximo</h3>${up.map(e=>evRow(e,true)+(e.kind==='examen'?s.target!=null?`<div class="est" style="margin:2px 0 8px">${needTxt(e)}.</div>`:`<div class="mut small" style="margin:2px 0 8px">Pon un objetivo de nota arriba y te digo qué necesitas sacar.</div>`:'')).join('')}`:''}
    <h3>Temario</h3><div class="mut small" style="margin-bottom:6px">Al crear un examen podrás marcar qué temas entran y el plan los irá repartiendo.</div>
-   <div>${tp.map(x=>`<div class="item"><button class="check ${x.done?'on':''}" data-act="tpt" data-s="${id}" data-id="${x.id}" aria-label="Dominado">${x.done?ic('check','s'):''}</button><div style="flex:1;${x.done?'color:var(--mut);text-decoration:line-through':''}">${h(x.t)}</div><button class="navb" data-act="tpd" data-s="${id}" data-id="${x.id}" aria-label="Quitar">${ic('x','s')}</button></div>`).join('')}</div>
-   <div class="row" style="margin-top:10px"><input class="inp" id="tpin" placeholder="Nuevo tema, p. ej. Tema 3: La Restauración"><button class="btn icon" data-act="tpa" data-s="${id}" aria-label="Añadir tema">${ic('plus')}</button></div>
+   <div>${tp.map(x=>`<div class="item"><button class="check ${x.done?'on':''}" data-act="tpt" data-s="${h(id)}" data-id="${h(x.id)}" aria-label="Dominado">${x.done?ic('check','s'):''}</button><div style="flex:1;${x.done?'color:var(--mut);text-decoration:line-through':''}">${h(x.t)}</div><button class="navb" data-act="tpd" data-s="${h(id)}" data-id="${h(x.id)}" aria-label="Quitar">${ic('x','s')}</button></div>`).join('')}</div>
+   <div class="row" style="margin-top:10px"><input class="inp" id="tpin" placeholder="Nuevo tema, p. ej. Tema 3: La Restauración"><button class="btn icon" data-act="tpa" data-s="${h(id)}" aria-label="Añadir tema">${ic('plus')}</button></div>
    <h3>Apuntes rápidos</h3><textarea class="inp" id="notes" placeholder="Fórmulas, dudas para el profe, fechas…">${h(S.notes[id]||'')}</textarea>
-   <button class="btn danger sm" style="margin-top:16px" data-act="delsubj" data-id="${id}">${ic('trash','s')} Quitar materia</button>`);
+   <button class="btn danger sm" style="margin-top:16px" data-act="delsubj" data-id="${h(id)}">${ic('trash','s')} Quitar materia</button>`);
   $('#tpin').addEventListener('keydown',e=>{if(e.key==='Enter')A.tpa({s:id})});
-  let nt;$('#notes').addEventListener('input',e=>{S.notes[id]=e.target.value;clearTimeout(nt);nt=setTimeout(save,600)});
+  $('#notes').addEventListener('input',e=>{S.notes[id]=e.target.value;save()});
   // Al cambiar el objetivo se vuelve a pintar la ficha (la nota que necesitas cambia) sin perder dónde estabas
   $('#tgt').addEventListener('change',e=>{const v=num(e.target.value);s.target=v!=null&&v>=0&&v<=10?v:null;save();render();
     const y=$('#sh').scrollTop;openSubj(id);$('#sh').scrollTop=y})}
@@ -2070,7 +2184,7 @@ function vPerfil(){
   <div class="between"><div><h2 style="margin-bottom:2px">Materias</h2><div class="mut" style="margin:0 2px 14px">${SUBJ().length} de ${MAX_SUBJ}</div></div>${SUBJ().length<MAX_SUBJ?`<button class="circ" data-act="addsubj" aria-label="Añadir materia">${ic('plus')}</button>`:''}</div>
   <div class="sgrid">${SUBJ().map(s=>{const a=subjAvg(s.id);let st,cl='warnc';
       if(a==null){st='Sin notas todavía';cl='mut'}else if(s.target==null){st='Sin objetivo';cl='mut'}else if(a>=s.target){st='Objetivo cumplido ✓';cl='okc'}else{st=`Te faltan ${fmt(s.target-a,1)} para el ${fmt(s.target,1).replace(',0','')}`;cl='mut'}
-      return `<button class="scard" data-act="subj" data-id="${s.id}"><div class="shead"><span class="letter" style="background:${col(s)}">${h(s.name[0])}</span><span class="nm">${h(s.name)}</span></div>
+      return `<button class="scard" data-act="subj" data-id="${h(s.id)}"><div class="shead"><span class="letter" style="background:${col(s)}">${h(s.name[0])}</span><span class="nm">${h(s.name)}</span></div>
       <div class="num">${fmtAvg(a)}</div><div class="st ${cl}">${st}</div></button>`}).join('')}</div>
   <div class="card tight tap row" style="margin-top:14px;padding:16px" data-act="bag"><span class="letter" style="background:rgba(47,124,246,.15);color:var(--acc2);width:48px;height:48px;border-radius:14px">${ic('bag')}</span>
     <div style="flex:1;min-width:0"><div style="font-size:18px;font-weight:700">Mochila</div><div class="mut">${S.files.length} ${S.files.length===1?'archivo':'archivos'} · ${S.memos.length} ${S.memos.length===1?'apunte':'apuntes'} rápidos</div></div>${ic('right')}</div>
@@ -2088,15 +2202,15 @@ function openSettings(){
      <span class="tsw" style="background:${t.sw[0]}"><i style="background:${t.sw[1]}"></i><i style="background:${t.sw[2]}"></i></span>${t.n}</button>`).join('')}</div>
    <label class="f" for="setname">Nombre</label><input class="inp" id="setname" value="${h(S.name)}">
    <label class="f" for="setreg">Comunidad</label><select class="inp" id="setreg">${REGIONS.map(r=>`<option ${r===S.region?'selected':''}>${r}</option>`).join('')}</select>
-   ${isESO()?'':`<label class="f" for="setpau">Fecha de la PAU</label><input class="inp" type="date" id="setpau" value="${S.pauDate}">`}
-   <div class="grid2"><div><label class="f" for="sett2">Inicio 2º trimestre</label><input class="inp" type="date" id="sett2" value="${S.trimStart.t2||''}"></div>
-     <div><label class="f" for="sett3">Inicio 3º trimestre</label><input class="inp" type="date" id="sett3" value="${S.trimStart.t3||''}"></div></div>
+   ${isESO()?'':`<label class="f" for="setpau">Fecha de la PAU</label><input class="inp" type="date" id="setpau" value="${h(S.pauDate)}">`}
+   <div class="grid2"><div><label class="f" for="sett2">Inicio 2º trimestre</label><input class="inp" type="date" id="sett2" value="${h(S.trimStart.t2)}"></div>
+     <div><label class="f" for="sett3">Inicio 3º trimestre</label><input class="inp" type="date" id="sett3" value="${h(S.trimStart.t3)}"></div></div>
    <div class="mut small" style="margin-top:6px">Si los dejas vacíos: el 2º desde enero y el 3º desde abril.</div>
    <label class="f" for="setcur">Curso</label><select class="inp" id="setcur">${[['e',1],['e',2],['e',3],['e',4],['b',1],['b',2]].map(([e,c])=>`<option value="${e}${c}" ${(e==='e')===isESO()&&(S.curso||2)===c?'selected':''}>${c}º de ${e==='e'?'ESO':'Bachillerato'}</option>`).join('')}</select>
    ${!isESO()&&(S.curso||2)===2?`<label class="f" for="setm1">Media de 1º de Bachillerato</label><input class="inp" id="setm1" inputmode="decimal" value="${S.media1!=null?fmt(S.media1,2):''}">`:''}
    <label class="f" for="setm2">Media de ${S.curso||2}º (vacío = la calcula con tus notas: ${fmt(media2Auto())})</label><input class="inp" id="setm2" inputmode="decimal" value="${S.media2Manual!=null?fmt(S.media2Manual,2):''}">
    <button class="btn" style="margin-top:18px" data-act="savesettings">Guardar</button>
-   <div class="note">${syncState==='ok'?'Tus datos se sincronizan entre el ordenador y el iPhone automáticamente.':syncState==='err'?'No se ha podido sincronizar ahora mismo; se guardan en este dispositivo y se subirán cuando vuelva la conexión.':'Tus datos se guardan en este dispositivo. Para llevarlos a otro, usa «Pasar mis datos a otro dispositivo».'}</div>
+   ${webSync?.available?`<button class="btn ghost" style="margin-top:12px" data-act="webSync">Sincronización y cuenta</button>`:`<div class="note">${syncState==='ok'?'Tus datos se sincronizan entre el ordenador y el iPhone automáticamente.':syncState==='err'?'No se ha podido sincronizar ahora mismo; se guardan en este dispositivo y se subirán cuando vuelva la conexión.':'Tus datos se guardan en este dispositivo. Para llevarlos a otro, usa «Pasar mis datos a otro dispositivo».'}</div>`}
    <button class="btn ghost" style="margin-top:12px" data-act="tourGo">${ic('map','s')} Ver la guía de la app</button>
    <button class="btn ghost" style="margin-top:12px" data-act="xfer">${ic('right','s')} Pasar mis datos a otro dispositivo</button>
    <button class="btn danger sm" style="margin-top:14px" data-act="reset">${ic('trash','s')} Borrar todos mis datos</button>`)}
@@ -2108,9 +2222,15 @@ const fromB64=t=>Uint8Array.from(atob(t),c=>c.charCodeAt(0));
 async function packState(){const j=JSON.stringify({...S,timer:null});
   try{if(window.CompressionStream){const st=new Blob([j]).stream().pipeThrough(new CompressionStream('gzip'));return 'RUMBO1:'+toB64(new Uint8Array(await new Response(st).arrayBuffer()))}}catch(e){}
   return 'RUMBO0:'+toB64(new TextEncoder().encode(j))}
-async function unpackState(code){const m=code.replace(/\s+/g,'').match(/RUMBO([01]):([A-Za-z0-9+/=]+)/);if(!m)throw new Error('code');
-  const b=fromB64(m[2]);if(m[1]==='0')return JSON.parse(new TextDecoder().decode(b));
-  const st=new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'));return JSON.parse(await new Response(st).text())}
+async function unpackState(code){const m=code.length<=8*1024*1024&&code.replace(/\s+/g,'').match(/^RUMBO([01]):([A-Za-z0-9+/=]+)$/);if(!m)throw new Error('code');
+  const b=fromB64(m[2]);if(m[1]==='0')return parseState(new TextDecoder().decode(b));
+  let bytes=0;
+  const limit=new TransformStream({transform(chunk,controller){
+    bytes+=chunk.byteLength;if(bytes>5*1024*1024)throw new Error('Tamaño de copia no válido');
+    controller.enqueue(chunk);
+  }});
+  const st=new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip')).pipeThrough(limit);
+  return parseState(await new Response(st).text())}
 function openXfer(){
   sheet(`<div class="between"><h2 style="margin:0">Pasar mis datos</h2><button class="navb" data-act="close" aria-label="Cerrar">${ic('x')}</button></div>
    <div class="note" style="margin-top:12px">1. En el dispositivo que <b style="color:var(--tx)">ya tiene</b> tus datos, pulsa «Copiar mis datos».<br>2. Mándate el código (por WhatsApp a ti mismo, por correo…).<br>3. En el <b style="color:var(--tx)">otro</b> dispositivo, abre esta misma pantalla, pega el código y pulsa «Cargar».<br>Si los dos tenían cosas, se juntan: no se pierde nada.</div>
@@ -2119,8 +2239,11 @@ function openXfer(){
    <label class="f" for="xin">Código del otro dispositivo</label>
    <textarea class="inp" id="xin" placeholder="Pega aquí el código (empieza por RUMBO)" style="height:80px;font-size:13px"></textarea>
    <button class="btn ${S.setup?'ghost':''}" style="margin-top:12px" data-act="xload">Cargar datos</button>`)}
-function importState(o){const R=hydrate(o);R.timer=null;R.resetAt=S.resetAt;
-  S=S.setup?hydrate(mergeStates(S,R)):R;S.setup=true;S.timer=null;save();closeSheet();tab='inicio';render();scrollTo(0,0);
+function importState(o){const R=hydrate(o);
+  if(S.resetAt&&R.resetAt!==S.resetAt&&!(R.updatedAt>S.resetAt)){toast('Esta copia es anterior al borrado de tus datos');return}
+  R.timer=null;R.resetAt=S.resetAt;
+  S=S.setup?hydrate(webSync?.merge?webSync.merge(S,R,{...defaults(),setup:true,resetAt:S.resetAt}):mergeStates(S,R)):R;
+  S.setup=true;save();closeSheet();tab='inicio';render();scrollTo(0,0);
   toast(S.name?`Datos cargados. ¡Hola, ${S.name}!`:'Datos cargados')}
 
 function openAnalysis(){
@@ -2155,11 +2278,15 @@ function openBag(){
   sheet(`<div class="between"><h2 style="margin:0">Mochila</h2><button class="navb" data-act="close" aria-label="Cerrar">${ic('x')}</button></div>
    <h3>Apuntes rápidos</h3>
    <div class="row"><input class="inp" id="memo" placeholder="Apunta algo: “preguntar al profe la pregunta 3”"><button class="btn icon" data-act="addmemo" aria-label="Guardar apunte">${ic('plus')}</button></div>
-   <div style="margin-top:6px">${S.memos.slice().reverse().map(m=>`<div class="item"><div style="flex:1;min-width:0;overflow-wrap:anywhere">${h(m.t)}<div class="mut small">${dShort(m.date)}</div></div><button class="navb" data-act="delmemo" data-id="${m.id}" aria-label="Borrar">${ic('x','s')}</button></div>`).join('')||'<div class="mut small" style="padding:8px 0">Sin apuntes todavía.</div>'}</div>
+   <div style="margin-top:6px">${S.memos.slice().reverse().map(m=>`<div class="item"><div style="flex:1;min-width:0;overflow-wrap:anywhere">${h(m.t)}<div class="mut small">${dShort(m.date)}</div></div><button class="navb" data-act="delmemo" data-id="${h(m.id)}" aria-label="Borrar">${ic('x','s')}</button></div>`).join('')||'<div class="mut small" style="padding:8px 0">Sin apuntes todavía.</div>'}</div>
    <h3>Archivos</h3>
-   ${assetsNS?`<div class="mut small" style="margin-bottom:10px">Fotos de la pizarra, apuntes o PDFs. Se ven también en tu otro dispositivo.</div>
-   <div class="files">${S.files.map(f=>/^image\//.test(f.type)?`<a href="${h(f.url)}" target="_blank" rel="noopener"><img src="${h(f.url)}" alt="${h(f.name)}"></a>`:`<a href="${h(f.url)}" target="_blank" rel="noopener">${ic('exam')}<br>${h(f.name)}</a>`).join('')}<div class="tap" data-act="upload" style="border:1.5px dashed var(--line);background:none">${ic('plus')}<br>Subir</div></div>
-   ${S.files.length?`<button class="btn ghost sm" style="margin-top:10px" data-act="managefiles">Gestionar archivos</button>`:''}`:`<div class="mut small">${window.claude?'Para subir archivos abre la app desde tu enlace con tu cuenta iniciada.':'En esta versión no se pueden subir archivos. Usa los apuntes rápidos de arriba.'}</div>`}`);
+   ${assetsNS||S.files.length?`<div class="files">${S.files.map(f=>{
+     const url=fileLink(f.url);
+     if(!url)return `<span class="mut small">${h(f.name)} · enlace no disponible</span>`;
+     return `<a href="${h(url)}" target="_blank" rel="noopener noreferrer">${assetsNS&&/^image\//.test(f.type)?`<img src="${h(url)}" alt="${h(f.name)}">`:ic('exam')+'<br>'+h(f.name)}</a>`;
+   }).join('')}${assetsNS?`<div class="tap" data-act="upload" style="border:1.5px dashed var(--line);background:none">${ic('plus')}<br>Subir</div>`:''}</div>
+   ${S.files.length?`<button class="btn ghost sm" style="margin-top:10px" data-act="managefiles">Gestionar archivos</button>`:''}`:''}
+   ${!assetsNS?`<div class="mut small">${window.claude?'Para subir archivos abre la app desde tu enlace con tu cuenta iniciada.':'En esta versión no se pueden subir archivos. Usa los apuntes rápidos de arriba.'}</div>`:''}`);
   $('#memo').addEventListener('keydown',e=>{if(e.key==='Enter')A.addmemo()})}
 function openManageFiles(){
   sheet(`<div class="between"><h2 style="margin:0">Archivos</h2><button class="navb" data-act="bag" aria-label="Volver">${ic('left')}</button></div>
@@ -2186,9 +2313,9 @@ function pauCalc(){
   return{nmb,cfg,access,bonus,cands,adm:access!=null?access+bonus:null,est:acc.some(x=>x&&x.e)||cands.some(c=>c.e),fail:cfg!=null&&(cfg<4||access<5)}}
 function openPau(){
   const P=S.pau,other=P.histChoice==='hes'?'fil':'hes';
-  const inp=(k,v,ph)=>`<input class="inp n" inputmode="decimal" data-pau="${k}" value="${h(v)}" placeholder="${ph}" aria-label="Nota">`;
+  const inp=(k,v,ph)=>`<input class="inp n" inputmode="decimal" data-pau="${h(k)}" value="${h(v)}" placeholder="${ph}" aria-label="Nota">`;
   const est=id=>{const a=subjAvg(id);return a!=null?'≈'+fmtAvg(a):'0–10'};
-  const wsel=id=>`<select class="inp n" style="width:76px" data-pw="${id}" aria-label="Ponderación">${[0,0.1,0.2].map(w=>`<option value="${w}" ${wOf(id)==w?'selected':''}>×${fmt(w,1)}</option>`).join('')}</select>`;
+  const wsel=id=>`<select class="inp n" style="width:76px" data-pw="${h(id)}" aria-label="Ponderación">${[0,0.1,0.2].map(w=>`<option value="${w}" ${wOf(id)==w?'selected':''}>×${fmt(w,1)}</option>`).join('')}</select>`;
   const tr=pauTr(),tn=h(trName()),c2=(S.curso||2)===2;
   sheet(`<div class="between"><h2 style="margin:0">Calculadora PAU</h2><button class="navb" data-act="close" aria-label="Cerrar">${ic('x')}</button></div>
    <div class="mut small" style="margin-top:4px">Quedan ${Math.max(0,diff(today(),S.pauDate))} días · ${dShort(S.pauDate)}</div>
@@ -2237,6 +2364,7 @@ function sheet(html){if(timerInt){clearInterval(timerInt);timerInt=null}
     clearTimeout(openT);openT=setTimeout(()=>ov.classList.remove('opening'),800)}else ov.classList.remove('opening')}
 function closeSheet(){if(timerInt){clearInterval(timerInt);timerInt=null}
   const ov=$('#ov'),sh=$('#sh');if(!sheetOpen())return;ov.classList.remove('opening');ov.classList.add('closing');
+  if(heldBase)queueMicrotask(()=>{if(heldBase&&!sheetOpen())applyAccountProfile(profile)});
   clearTimeout(closeT);closeT=setTimeout(()=>{ov.classList.remove('on','closing');sh.innerHTML='';sh.style.transform='';sh.style.transition=''},250)}
 // Deslizar la hoja hacia abajo para cerrarla (no con el temporizador en marcha)
 (()=>{const sh=$('#sh');let d=null;
@@ -2246,7 +2374,7 @@ function closeSheet(){if(timerInt){clearInterval(timerInt);timerInt=null}
     if(dy>120||fast)A.no();else{sh.style.transition='transform .3s var(--spring)';sh.style.transform=''}});})();
 // no = qué hacer al cancelar (por ejemplo, volver al temporizador); si no se pasa, solo se cierra
 function ask(msg,yes,fn,no){onYes=fn;onNo=no||null;sheet(`<h2>${h(msg)}</h2><div style="display:grid;gap:10px"><button class="btn danger" data-act="yes">${h(yes)}</button><button class="btn ghost" data-act="no">Cancelar</button></div>`)}
-function subjChips(sel){return `<div class="chips" id="sc">${SUBJ().map(s=>`<button class="${s.id===sel?'on':''}" data-act="pick" data-s="${s.id}"><span class="dot" style="background:${col(s)}"></span>${h(s.name)}</button>`).join('')}</div>`}
+function subjChips(sel){return `<div class="chips" id="sc">${SUBJ().map(s=>`<button class="${s.id===sel?'on':''}" data-act="pick" data-s="${h(s.id)}"><span class="dot" style="background:${col(s)}"></span>${h(s.name)}</button>`).join('')}</div>`}
 const picked=()=>$('#sc .on')?.dataset.s;
 
 function openQuick(){
@@ -2287,15 +2415,15 @@ function openEvent(kind,id,date){
    ${e&&e.grade!=null?`<label class="f" for="evg">Nota</label><input class="inp" inputmode="decimal" id="evg" value="${h(formNumber(e.grade))}">`:''}
    <div style="display:grid;gap:10px;margin-top:20px">
     <button class="btn" data-act="saveev">Guardar</button>
-    ${e&&ex&&e.grade==null&&e.date<=today()?`<button class="btn ghost" data-act="grade" data-id="${e.id}">Poner nota</button>`:''}
-    ${e&&!ex?`<button class="btn ghost" data-act="evdone" data-id="${e.id}">${e.done?'Marcar como pendiente':'Marcar como entregada'}</button>`:''}
-    ${e?`<button class="btn danger" data-act="delev" data-id="${e.id}">Eliminar</button>`:''}</div>`);
+    ${e&&ex&&e.grade==null&&e.date<=today()?`<button class="btn ghost" data-act="grade" data-id="${h(e.id)}">Poner nota</button>`:''}
+    ${e&&!ex?`<button class="btn ghost" data-act="evdone" data-id="${h(e.id)}">${e.done?'Marcar como pendiente':'Marcar como entregada'}</button>`:''}
+    ${e?`<button class="btn danger" data-act="delev" data-id="${h(e.id)}">Eliminar</button>`:''}</div>`);
   $('#evd').addEventListener('input',updEst);$('#evh').addEventListener('input',()=>{F.hours=eventHours($('#evh'));updEst()});
   $('#evw')?.addEventListener('input',()=>{const v=num($('#evw').value);F.w=v!=null?Math.max(0,Math.min(100,v)):null;updEst()});
   renderTopicSel();updEst()}
 function renderTopicSel(){const el=$('#tpsel');if(!el)return;const tp=S.topics[F.subj]||[];
   F.topicIds=F.topicIds.filter(id=>tp.some(x=>x.id===id));
-  el.innerHTML=tp.length?`<label class="f">Temas de tu temario que entran</label><div class="chips">${tp.map(x=>`<button class="${F.topicIds.includes(x.id)?'on':''}" data-act="tpsel" data-id="${x.id}">${h(x.t)}</button>`).join('')}</div>`:'';
+  el.innerHTML=tp.length?`<label class="f">Temas de tu temario que entran</label><div class="chips">${tp.map(x=>`<button class="${F.topicIds.includes(x.id)?'on':''}" data-act="tpsel" data-id="${h(x.id)}">${h(x.t)}</button>`).join('')}</div>`:'';
   if(F.topicIds.length){F.temas=F.topicIds.length;$('#tnum').textContent=F.temas}}
 function updEst(){const box=$('#estbox');if(!box)return;
   const nc=nextClass(F.subj,today()),nxc=$('#nxc');
@@ -2327,8 +2455,8 @@ function openGrade(id,subj,auto){
    <div class="seg" id="effs" style="display:flex">${[1,2,3,4,5].map(n=>`<button style="flex:1" class="${n===eff?'on':''}" data-act="eff" data-n="${n}">${n}</button>`).join('')}</div>
    <div class="mut small" style="margin-top:6px">${e?'Sugerido según lo que estudiaste para este examen. ':''}1 = casi nada · 5 = a tope</div>
    <div id="xpprev" class="mut small" style="margin-top:12px"></div>
-   <button class="btn" style="margin-top:18px" data-act="savegrade" data-id="${e?.id||''}">Guardar nota</button>
-   ${e?`<button class="link" style="color:var(--mut)" data-act="snooze" data-id="${e.id}">Aún no me la han dado</button>`:''}`);
+   <button class="btn" style="margin-top:18px" data-act="savegrade" data-id="${h(e?.id||'')}">Guardar nota</button>
+   ${e?`<button class="link" style="color:var(--mut)" data-act="snooze" data-id="${h(e.id)}">Aún no me la han dado</button>`:''}`);
   $('#gv').addEventListener('input',updXP);setTimeout(()=>$('#gv')?.focus(),50)}
 function updXP(){const g=num($('#gv')?.value),n=+$('#effs .on').dataset.n;$('#xpprev').innerHTML=g!=null&&g>=0&&g<=10?`Ganarás <b style="color:var(--acc2)">${gradeXP(g,n)} XP</b>`:''}
 
@@ -2341,7 +2469,7 @@ function maybeAskGrade(){
   S.askedOn=today();save();openGrade(e.id,null,true)}
 function openGradesList(){
   sheet(`<div class="between"><h2 style="margin:0">Exámenes sin nota</h2><button class="navb" data-act="close" aria-label="Cerrar">${ic('x')}</button></div>
-   <div style="margin-top:10px">${pendingGrades().map(e=>`<div class="item tap" data-act="grade" data-id="${e.id}"><span class="cbar" style="background:${col(sb(e.subj))}"></span><div style="flex:1;min-width:0"><div style="font-weight:650" class="ell">${h(sb(e.subj).name)}</div><div class="mut small">${h(e.title)} · ${dShort(e.date)}</div></div>${ic('right')}</div>`).join('')}</div>`)}
+   <div style="margin-top:10px">${pendingGrades().map(e=>`<div class="item tap" data-act="grade" data-id="${h(e.id)}"><span class="cbar" style="background:${col(sb(e.subj))}"></span><div style="flex:1;min-width:0"><div style="font-weight:650" class="ell">${h(sb(e.subj).name)}</div><div class="mut small">${h(e.title)} · ${dShort(e.date)}</div></div>${ic('right')}</div>`).join('')}</div>`)}
 
 function openAddSubj(){
   sheet(`<div class="between"><h2 style="margin:0">Nueva materia</h2><button class="navb" data-act="close" aria-label="Cerrar">${ic('x')}</button></div>
@@ -2506,11 +2634,11 @@ const A={
     toast(wasNew?`${ex?'Examen añadido':'Tarea añadida'}${date>=today()?' · plan actualizado':''}`:'Guardado')},
   delev:d=>ask('¿Eliminar este examen o tarea?','Eliminar',()=>{tomb('ev:'+d.id);S.events=S.events.filter(e=>e.id!==d.id);save();render()}),
   evdone:d=>{const e=evById(d.id);e.done=!e.done;e.u=Date.now();closeSheet();
-    if(e.done){e.xp=uid();addXP(20,'tarea entregada',e.xp)}else{if(takeXP(20,e.xp))toast('−20 XP · tarea pendiente');delete e.xp;save()}render()},
+    if(e.done){e.xp=uid();addXP(20,'tarea entregada',e.xp,e.u,'event:'+e.id)}else{if(takeXP(20,e.xp))toast('−20 XP · tarea pendiente');delete e.xp;save()}render()},
   savegrade:d=>{const g=num($('#gv').value);if(g==null||g<0||g>10){toast('Pon una nota entre 0 y 10');return}
     const n=+$('#effs .on').dataset.n;let e;
     if(d.id)e=evById(d.id);else{e={id:uid(),kind:'examen',subj:picked(),title:$('#evt').value.trim()||'Examen',date:$('#evd').value||today(),temas:1,level:'normal'};S.events.push(e)}
-    e.grade=g;e.effort=n;e.u=Date.now();save();closeSheet();addXP(gradeXP(g,n),`${fmt(g,1)} en ${sb(e.subj).name}`);render()},
+    e.grade=g;e.effort=n;e.u=Date.now();e.xp=uid();addXP(gradeXP(g,n),`${fmt(g,1)} en ${sb(e.subj).name}`,e.xp,e.u,'event:'+e.id);closeSheet();render()},
   // «Estudiar ahora» lleva a la pestaña Estudio (id interno 'clase'), donde está la sesión
   free:()=>A.tab({t:'clase'}),
   sesSubj:d=>{if(SES.subj===d.s)return;SES.subj=d.s;render()},
@@ -2553,7 +2681,7 @@ const A={
   subj:d=>openSubj(d.id),
   tpa:d=>{const v=$('#tpin').value.trim();if(!v)return;(S.topics[d.s]=S.topics[d.s]||[]).push({id:uid(),t:v,done:false});save();openSubj(d.s);render();setTimeout(()=>$('#tpin')?.focus(),30)},
   tpt:d=>{const x=S.topics[d.s].find(x=>x.id===d.id);x.done=!x.done;x.u=Date.now();
-    if(x.done){FX.tick=d.id;x.xp=uid();addXP(10,'tema dominado',x.xp)}else{if(takeXP(10,x.xp))toast('−10 XP · tema sin dominar');delete x.xp;save()}openSubj(d.s);render()},
+    if(x.done){FX.tick=d.id;x.xp=uid();addXP(10,'tema dominado',x.xp,x.u,'topic:'+x.id)}else{if(takeXP(10,x.xp))toast('−10 XP · tema sin dominar');delete x.xp;save()}openSubj(d.s);render()},
   tpd:d=>{tomb('tp:'+d.id);S.topics[d.s]=S.topics[d.s].filter(x=>x.id!==d.id);save();openSubj(d.s);render()},
   av:d=>{const w=+d.w;S.avail[w]=Math.max(0,Math.min(360,S.avail[w]+ +d.d));save();render();if(d.sh)openAvail()},
   avcopy:()=>{for(const w of [2,3,4,5])S.avail[w]=S.avail[1];save();render();openAvail();toast('Copiado de martes a viernes')},
@@ -2602,7 +2730,9 @@ const A={
     catch(e){if(o){o.focus();o.select()}toast('Mantén pulsado el código de abajo para copiarlo')}},
   xshare:async()=>{const code=await packState();try{await navigator.share({title:'Mis datos de Rumbo',text:code})}catch(e){if(e&&e.name!=='AbortError')A.xcopy()}},
   xload:async()=>{const v=$('#xin').value;if(!v.trim()){toast('Pega primero el código');return}
-    try{importState(await unpackState(v))}catch(e){toast('Ese código no es válido. Cópialo entero, empieza por RUMBO')}},
+    const account=localAccount,input=$('#xin');
+    try{const data=await unpackState(v);if(account===localAccount&&sheetOpen()&&input===$('#xin'))importState(data)}
+    catch(e){if(input===$('#xin'))toast('Ese código no es válido. Cópialo entero, empieza por RUMBO')}},
   settings:()=>openSettings(),analysis:()=>openAnalysis(),progress:()=>openProgress(),pau:()=>openPau(),bag:()=>openBag(),
   managefiles:()=>openManageFiles(),addsubj:()=>openAddSubj(),
   savesettings:()=>{S.name=$('#setname').value.trim();S.region=$('#setreg').value;if($('#setpau')?.value)S.pauDate=$('#setpau').value;
@@ -2617,8 +2747,8 @@ const A={
   addmemo:()=>{const v=$('#memo').value.trim();if(!v)return;S.memos.push({id:uid(),t:v,date:today()});save();openBag();render()},
   delmemo:d=>{tomb('memo:'+d.id);S.memos=S.memos.filter(m=>m.id!==d.id);save();openBag();render()},
   upload:()=>$('#upf').click(),
-  delfile:d=>ask('¿Borrar este archivo para siempre?','Borrar',async()=>{try{await assetsNS.delete(d.id)}catch(e){}tomb('file:'+d.id);S.files=S.files.filter(f=>f.id!==d.id);save();render();openBag()}),
-  reset:()=>ask('Se borrarán todos tus datos en todos tus dispositivos. ¿Seguro?','Borrar todo',()=>{S=defaults();S.resetAt=Date.now();save();render()})
+  delfile:d=>ask(assetsNS?'¿Borrar este archivo para siempre?':'¿Quitar este enlace de Rumbo?','Borrar',async()=>{if(assetsNS)try{await assetsNS.delete(d.id)}catch(e){}tomb('file:'+d.id);S.files=S.files.filter(f=>f.id!==d.id);save();render();openBag()}),
+  reset:()=>ask('Se borrarán todos tus datos en todos tus dispositivos. ¿Seguro?','Borrar todo',()=>{const resetAt=Math.max(Date.now(),S.resetAt+1,S.updatedAt+1);S=defaults();S.resetAt=resetAt;save();render()})
 };
 document.addEventListener('click',ev=>{
   if(ev.target.id==='ov'){if(onNo)A.no();else if(!S.timer||!$('#tt'))closeSheet();return}
@@ -2672,7 +2802,8 @@ function render(){
   document.body.classList.toggle('onbm',!S.setup);
   if(!S.setup){obSync();setTop('');
     if(needInstall()){setMain(vInst(),instDone?'instok':'inst');return}
-    setMain(syncReady?vOnb():`<div class="loading" aria-label="Cargando"><svg viewBox="0 0 64 64"><rect width="64" height="64" rx="15" fill="var(--logo-bg)"/><path d="M20 45 32 14 44 45 32 37.5Z" fill="var(--logo-fg)"/><path d="M32 14 44 45 32 37.5Z" fill="var(--logo-fg2)"/></svg></div>`,syncReady?'onb'+OB.step:'load');return}
+    const ready=syncReady&&!webSync?.waiting();
+    setMain(ready?vOnb():`<div class="loading" aria-label="Cargando"><svg viewBox="0 0 64 64"><rect width="64" height="64" rx="15" fill="var(--logo-bg)"/><path d="M20 45 32 14 44 45 32 37.5Z" fill="var(--logo-fg)"/><path d="M32 14 44 45 32 37.5Z" fill="var(--logo-fg2)"/></svg></div>`,ready?'onb'+OB.step:'load');return}
   planClock=studyClock();
   viewPlan=buildStudyPlan();
   try{
@@ -2700,5 +2831,7 @@ initSync();
 setTimeout(setSyncReady,5000);
 </script>
 
+<!-- FIREBASE WEB -->
+<script type="module" src="./sync-web.mjs?v=4"></script>
 </body>
 </html>

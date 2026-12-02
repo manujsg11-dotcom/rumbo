@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "preview": "node scripts/preview.cjs",
-    "test": "node --test tests/planificador.test.cjs tests/interfaz.test.cjs",
+    "test": "node --test tests/*.test.cjs",
     "test:plan": "node --test tests/planificador.test.cjs",
     "test:ui": "node --test tests/interfaz.test.cjs"
   },

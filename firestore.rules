@@ -1,0 +1,23 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId}/rumbo/state {
+      function owner() {
+        return request.auth != null && request.auth.uid == userId;
+      }
+
+      function validState() {
+        let state = request.resource.data;
+        return state.keys().hasAll(['json', 'revision'])
+          && state.keys().hasOnly(['json', 'revision'])
+          && state.json is string && state.json.size() <= 900000
+          && state.revision is int && state.revision > 0;
+      }
+
+      allow get: if owner();
+      allow create: if owner() && validState() && request.resource.data.revision == 1;
+      allow update: if owner() && validState()
+        && request.resource.data.revision == resource.data.revision + 1;
+    }
+  }
+}

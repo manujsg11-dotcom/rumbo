@@ -5,7 +5,7 @@ function exportArtifact(web) {
   const first = web.indexOf('<title>Rumbo</title>');
   const worker = web.indexOf("<script>if('serviceWorker' in navigator)", first);
   const body = web.indexOf('<div class="deco"', worker);
-  const end = web.lastIndexOf('</body>');
+  const end = web.indexOf('<!-- FIREBASE WEB -->', body);
   if (first < 0 || worker <= first || body <= worker || end <= body) {
     throw new Error('No se encuentra el contenido de Rumbo dentro de la página web.');
   }

@@ -1,10 +1,11 @@
 const scope = self.registration.scope;
 const prefix = 'rumbo:' + scope + ':';
-const cacheName = prefix + '2';
+const cacheName = prefix + '4';
 const home = new URL('./', scope).href;
 const index = new URL('index.html', scope).href;
 const assets = new Set([
-  home, index, ...['manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png']
+  home, index, ...['manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
+    'sync-web.mjs?v=4', 'sync-core.mjs?v=4', 'firebase-config.mjs?v=4']
     .map(path => new URL(path, scope).href),
 ]);
 
@@ -30,6 +31,10 @@ self.addEventListener('fetch', event => {
   event.respondWith((async () => {
     const cache = await caches.open(cacheName);
     const key = url.href === home ? index : url.href;
+    if (url.pathname.endsWith('.mjs')) {
+      const versioned = await cache.match(key);
+      if (versioned) return versioned;
+    }
     try {
       const response = await fetch(request);
       if (response.ok) {

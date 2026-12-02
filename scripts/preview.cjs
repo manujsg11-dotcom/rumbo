@@ -1,4 +1,5 @@
 const http = require('node:http');
+const https = require('node:https');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const exportArtifact = require('./export-artifact.cjs');
@@ -8,6 +9,8 @@ const files = new Map([
   ['index.html', 'text/html; charset=utf-8'],
   ['sw.js', 'text/javascript; charset=utf-8'],
   ['manifest.webmanifest', 'application/manifest+json'],
+  ...['sync-web.mjs', 'sync-core.mjs', 'firebase-config.mjs']
+    .map(file => [file, 'text/javascript; charset=utf-8']),
   ...[180, 192, 512].map(size => [`icon-${size}.png`, 'image/png']),
 ]);
 
@@ -34,18 +37,19 @@ async function serve(request, response) {
   response.end(body);
 }
 
-async function preview(port = 0) {
-  const server = http.createServer((request, response) => {
+async function preview(port = 0, {host = '127.0.0.1', tls} = {}) {
+  const handler = (request, response) => {
     serve(request, response).catch(() => {
       response.writeHead(500);
       response.end('Error al cargar Rumbo');
     });
-  });
+  };
+  const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', resolve);
+    server.listen(port, host, resolve);
   });
-  return {server, origin: `http://127.0.0.1:${server.address().port}`};
+  return {server, origin: `${tls ? 'https' : 'http'}://${host}:${server.address().port}`};
 }
 
 if (require.main === module) {
